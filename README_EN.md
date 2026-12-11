@@ -17,7 +17,6 @@ Serial Agent Plus is an AI-powered embedded serial debugging platform. It chains
 - [Repository Structure](#repository-structure)
 - [Development Commands](#development-commands)
 - [FAQ](#faq)
-- [Contributing](#contributing)
 
 ## What This Project Does
 
@@ -282,15 +281,19 @@ Yes. Extension ID, command IDs, settings keys (`serialagent-plus.*`) and the dis
 
 Settings keys were renamed and are not auto-migrated, and the Keil build/flash commands plus the `F7` binding were removed.
 
-## Contributing
+## About Modifications And Forks
 
-- Make sure `npm test` and all three type checks pass before pushing
-- Update the matching README (Chinese / English) when behaviour changes
-- In issues and PRs, mention the serial chip, firmware framework (e.g. RT-Thread) and reproduction steps
+This project is developed end-to-end with AI assistance (a human drives the
+requirements and reviews the results) and is maintained primarily for its
+author's own workflow; external feature requests and pull requests are not
+actively triaged. If you want to change something, feel free to modify the
+source directly (fork it or patch it locally) — AI agents work well on this
+codebase too. The repository structure and the `npm test` / type-check
+commands above should help you verify your changes.
 
-Upstream project:
-
-- <https://github.com/Rance-OwO/Serial-Agent>
+If you publish a derivative, please follow [LICENSE](LICENSE) (MIT), keep the original
+copyright notices, and keep the published identifiers distinct from upstream
+[Serial-Agent](https://github.com/Rance-OwO/Serial-Agent).
 
 ## License
 

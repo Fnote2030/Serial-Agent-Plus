@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+﻿import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('vscode', () => ({
   window: {
@@ -202,7 +202,7 @@ describe('MonitorHost trigger-mode send', () => {
 
   it('replies after the delay when a received line contains the trigger text', () => {
     host.setTriggers(monitorId, [{
-      id: 't1', enabled: true, hex: false, trigger: 'BOOT', reply: 'AT+START', delayMs: 500,
+      id: 't1', enabled: true, hex: false, trigger: 'BOOT', reply: 'AT+START', delayMs: 500, comment: '',
     }]);
 
     host.runtime(monitorId)!.session.feed('device BOOT ok\r\n');
@@ -215,9 +215,9 @@ describe('MonitorHost trigger-mode send', () => {
 
   it('ignores disabled rules and rules without trigger or reply', () => {
     host.setTriggers(monitorId, [
-      { id: 't1', enabled: false, hex: false, trigger: 'BOOT', reply: 'AT+START', delayMs: 0 },
-      { id: 't2', enabled: true, hex: false, trigger: '', reply: 'X', delayMs: 0 },
-      { id: 't3', enabled: true, hex: false, trigger: 'BOOT', reply: '', delayMs: 0 },
+      { id: 't1', enabled: false, hex: false, trigger: 'BOOT', reply: 'AT+START', delayMs: 0, comment: '' },
+      { id: 't2', enabled: true, hex: false, trigger: '', reply: 'X', delayMs: 0, comment: '' },
+      { id: 't3', enabled: true, hex: false, trigger: 'BOOT', reply: '', delayMs: 0, comment: '' },
     ]);
 
     host.runtime(monitorId)!.session.feed('BOOT\r\n');
@@ -227,7 +227,7 @@ describe('MonitorHost trigger-mode send', () => {
 
   it('resets the pending delay on a newer matching line (no backlog burst)', () => {
     host.setTriggers(monitorId, [{
-      id: 't1', enabled: true, hex: false, trigger: 'PING', reply: 'PONG', delayMs: 300,
+      id: 't1', enabled: true, hex: false, trigger: 'PING', reply: 'PONG', delayMs: 300, comment: '',
     }]);
 
     const session = host.runtime(monitorId)!.session;
@@ -243,7 +243,7 @@ describe('MonitorHost trigger-mode send', () => {
   it('matches HEX trigger bytes against the raw line and sends the HEX reply', () => {
     host.runtime(monitorId)!.manager.updateSettings({ hexMode: true, rxIdleWrapMs: 20 });
     host.setTriggers(monitorId, [{
-      id: 't1', enabled: true, hex: true, trigger: 'A5 01', reply: '5A A5', delayMs: 0,
+      id: 't1', enabled: true, hex: true, trigger: 'A5 01', reply: '5A A5', delayMs: 0, comment: '',
     }]);
 
     (host.runtime(monitorId)!.manager as any)._processReceivedData(Buffer.from([0x00, 0xa5, 0x01, 0xff]));
@@ -258,7 +258,7 @@ describe('MonitorHost trigger-mode send', () => {
   it('matches text triggers while in HEX display mode by decoding the received bytes', () => {
     host.runtime(monitorId)!.manager.updateSettings({ hexMode: true, rxIdleWrapMs: 20 });
     host.setTriggers(monitorId, [{
-      id: 't1', enabled: true, hex: false, trigger: 'OK', reply: 'DONE', delayMs: 0,
+      id: 't1', enabled: true, hex: false, trigger: 'OK', reply: 'DONE', delayMs: 0, comment: '',
     }]);
 
     // "OK" 的 ASCII 字节
@@ -267,5 +267,186 @@ describe('MonitorHost trigger-mode send', () => {
     vi.advanceTimersByTime(10); // 冲刷延时回复的 setTimeout(0)
 
     expect(writes).toEqual(['DONE']);
+  });
+});
+
+describe('MonitorHost sequence send', () => {
+  let host: MonitorHost;
+  let monitorId: string;
+  let events: MonitorHostEvent[];
+  let writes: string[];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    const registry = new MonitorRegistry(createStorage());
+    monitorId = registry.create().id;
+    events = [];
+    host = new MonitorHost(registry, (event) => { events.push(event); });
+    writes = attachFakePort(host, monitorId);
+  });
+
+  afterEach(() => {
+    host.dispose();
+    vi.useRealTimers();
+  });
+
+  it('runs ordered rows in ascending order, waiting each row delay between sends', () => {
+    host.setSequences(monitorId, [
+      { order: 2, hex: false, data: 'second', delayMs: 200, comment: '' },
+      { order: 0, hex: false, data: 'skipped', delayMs: 0, comment: '' },
+      { order: 1, hex: true, data: 'AA', delayMs: 300, comment: 'first' },
+    ]);
+
+    host.runSequence(monitorId, true);
+
+    // 第一行立即发送；SEQ>> 前缀与手动/触发区分（0xAA 经 fake 端口 toString('utf8') 后为替换符）
+    expect(writes).toEqual([Buffer.from('AA', 'hex').toString('utf8')]);
+    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ HEX>> AA'], kind: 'echo' });
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: true });
+
+    vi.advanceTimersByTime(300); // 第一行延时
+    expect(writes).toEqual([Buffer.from('AA', 'hex').toString('utf8'), 'second']);
+    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ>> second'], kind: 'echo' });
+
+    vi.advanceTimersByTime(200); // 第二行延时后序列结束
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
+    vi.advanceTimersByTime(1000);
+    expect(writes).toEqual([Buffer.from('AA', 'hex').toString('utf8'), 'second']); // order 0 的行不参与
+  });
+
+  it('stops immediately when asked and reports not running', () => {
+    host.setSequences(monitorId, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: '' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+
+    host.runSequence(monitorId, true);
+    expect(writes).toEqual(['a']);
+
+    host.runSequence(monitorId, false);
+    vi.advanceTimersByTime(1000);
+    expect(writes).toEqual(['a']); // 第二行不再发送
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
+  });
+
+  it('reports not running when there are no ordered rows or the port is disconnected', () => {
+    host.setSequences(monitorId, [{ order: 0, hex: false, data: 'x', delayMs: 0, comment: '' }]);
+    host.runSequence(monitorId, true);
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
+
+    // 注册表先建监视器再构造宿主（宿主只为构造时已存在的监视器 spawn 运行时）
+    const registry2 = new MonitorRegistry(createStorage());
+    const id2 = registry2.create().id;
+    const disconnected = new MonitorHost(registry2, (event) => { events.push(event); });
+    disconnected.setSequences(id2, [{ order: 1, hex: false, data: 'y', delayMs: 0, comment: '' }]);
+    disconnected.runSequence(id2, true);
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId: id2, running: false });
+    disconnected.dispose();
+  });
+
+  it('echoes SEQ>> for click-to-send single rows and ignores empty data', () => {
+    host.sendSequenceRow(monitorId, 'AT+Z', false);
+    expect(writes).toEqual(['AT+Z']);
+    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ>> AT+Z'], kind: 'echo' });
+
+    host.sendSequenceRow(monitorId, '   ', false);
+    expect(writes).toEqual(['AT+Z']);
+  });
+
+  it('expands \\r \\n escapes in text-mode sequence and trigger sends', () => {
+    host.sendSequenceRow(monitorId, 'AT\\r\\n', false);
+    expect(writes).toEqual(['AT\r\n']);
+    // 回显保持用户输入原文（不展开转义）
+    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ>> AT\\r\\n'], kind: 'echo' });
+
+    host.setTriggers(monitorId, [{
+      id: 't1', enabled: true, hex: false, trigger: 'BOOT', reply: 'OK\\nBYE', delayMs: 0, comment: '',
+    }]);
+    host.runtime(monitorId)!.session.feed('BOOT\r\n');
+    vi.advanceTimersByTime(10); // 冲刷延时回复的 setTimeout(0)
+    expect(writes).toEqual(['AT\r\n', 'OK\nBYE']);
+  });
+
+  it('does not expand escapes in HEX-mode sends', () => {
+    host.sendSequenceRow(monitorId, '41 5c 72 42', true);
+    // HEX 按字节发送：5c 72 原样（不当作 \r 解释）
+    expect(writes).toEqual([Buffer.from('415C7242', 'hex').toString('utf8')]);
+  });
+
+  it('keeps a running sequence alive when only comment/delay are edited', () => {
+    host.setSequences(monitorId, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: 'first' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+    host.runSequence(monitorId, true);
+    const runningCountAfterStart = events.filter((e) => e.type === 'sequenceState' && e.running).length;
+
+    // 只改注释与延时：不打断运行中的序列（无停止广播，仍按原延时完成）
+    const result = host.setSequences(monitorId, [
+      { order: 1, hex: false, data: 'a', delayMs: 500, comment: 'edited comment' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+    expect(result.structuralChange).toBe(false);
+    // 编辑后立即推进 100ms：原延时（100ms）内第二行照常发出（运行未被打断）
+    vi.advanceTimersByTime(100);
+    expect(writes).toEqual(['a', 'b']);
+    // 只有一次 running=true 启动广播、一次运行结束的 running=false，没有中间停止广播
+    expect(events.filter((event) => event.type === 'sequenceState' && event.running))
+      .toHaveLength(runningCountAfterStart);
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
+  });
+
+  it('stops a running sequence when a structural field changes (order/hex/data)', () => {
+    host.setSequences(monitorId, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: '' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+    host.runSequence(monitorId, true);
+
+    // 改数据（结构变化）：立即停止
+    const result = host.setSequences(monitorId, [
+      { order: 1, hex: false, data: 'a-changed', delayMs: 100, comment: '' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+    expect(result.structuralChange).toBe(true);
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
+    vi.advanceTimersByTime(1000);
+    expect(writes).toEqual(['a']);
+  });
+
+  it('loops from the first row after the last row when loop is enabled', () => {
+    host.setSequences(monitorId, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: '' },
+      { order: 2, hex: false, data: 'b', delayMs: 150, comment: '' },
+    ]);
+
+    host.runSequence(monitorId, true, true);
+    expect(writes).toEqual(['a']);
+
+    vi.advanceTimersByTime(100); // t=100: a 延时到，发 b
+    expect(writes).toEqual(['a', 'b']);
+    vi.advanceTimersByTime(150); // t=250: b 延时到（循环：回到第一行），发 a
+    expect(writes).toEqual(['a', 'b', 'a']);
+    vi.advanceTimersByTime(150); // t=400: a 延时到，发 b
+    expect(writes).toEqual(['a', 'b', 'a', 'b']);
+    expect(events.filter((event) => event.type === 'sequenceState' && event.running)).toHaveLength(1);
+
+    // 循环运行中手动停止：已调度的下一行定时被取消
+    host.runSequence(monitorId, false);
+    vi.advanceTimersByTime(1000);
+    expect(writes).toEqual(['a', 'b', 'a', 'b']);
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
+  });
+
+  it('loop=false finishes after one pass (no restart)', () => {
+    host.setSequences(monitorId, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: '' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+
+    host.runSequence(monitorId, true, false);
+    vi.advanceTimersByTime(1000);
+    expect(writes).toEqual(['a', 'b']);
+    expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
   });
 });

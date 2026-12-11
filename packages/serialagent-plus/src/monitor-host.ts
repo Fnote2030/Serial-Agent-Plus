@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { SerialManager } from './serial-manager';
-import { MonitorRegistry, MonitorMeta, MonitorStorage, TriggerRule } from './monitor-registry';
+import { MonitorRegistry, MonitorMeta, MonitorStorage, TriggerRule, SequenceRow } from './monitor-registry';
 import { TerminalSession } from './terminal-session';
 import { SerialConfig, SerialEncoding } from './types';
 import { decodeSerialText, encodeSerialText } from './text-codec';
@@ -21,8 +21,12 @@ export interface MonitorRuntime {
   hexLogPending: string;
   /** 触发发送规则（与注册表 meta.triggers 同步的运行时副本） */
   triggers: TriggerRule[];
+  /** 顺序发送行（与注册表 meta.sequences 同步的运行时副本） */
+  sequences: SequenceRow[];
   /** 每条规则待发的延时回复定时器（按规则下标索引，新触发重置旧定时） */
   triggerTimers: Map<number, ReturnType<typeof setTimeout>>;
+  /** 顺序发送运行状态（null = 未运行；timer 为当前行延时定时器） */
+  sequence: { timer: ReturnType<typeof setTimeout> | null; index: number; loop: boolean; rows: SequenceRow[] } | null;
   /** 最近一次设置的周期（定时器停止后仍保留，供新视口同步显示） */
   periodicIntervalMs: number;
   /** 周期发送状态：定时器在宿主侧运行，视口只发指令/收状态，天然不会双发 */
@@ -55,6 +59,25 @@ function stripOsc(text: string): string {
 }
 
 /**
+ * 解释发送文本的转义序列（文本模式）：\r \n \t \0 \xNN \\；
+ * 与 webview 手动发送的 unescapeSendText 逻辑一致（触发/顺序发送共用）。
+ */
+function unescapeSendText(text: string): string {
+  return String(text).replace(/\\(x[0-9a-fA-F]{2}|r|n|t|0|\\)/g, (match, seq) => {
+    if (seq.charAt(0) === 'x' || seq.charAt(0) === 'X') {
+      return String.fromCharCode(parseInt(seq.slice(1), 16));
+    }
+    switch (seq) {
+      case 'r': return '\r';
+      case 'n': return '\n';
+      case 't': return '\t';
+      case '0': return '\x00';
+    }
+    return match;
+  });
+}
+
+/**
  * Serial Monitor 宿主：组合 MonitorRegistry（元数据/持久化）与每监视器运行时；
  * 对上（provider/bridge/状态栏）提供统一的监视与操作入口。
  */
@@ -84,6 +107,7 @@ export class MonitorHost implements vscode.Disposable {
     for (const rt of this._runtimes.values()) {
       this._stopPeriodic(rt);
       this._clearTriggerTimers(rt);
+      this._stopSequenceSilent(rt);
       rt.session.dispose();
       void rt.manager.disconnect();
     }
@@ -217,6 +241,7 @@ export class MonitorHost implements vscode.Disposable {
             rt.pendingTerminalBytes = null;
             rt.hexLogPending = ''; // 与 manager 断开时丢弃未提交 HEX 行为一致
             this._clearTriggerTimers(rt); // 断开后挂起的延时回复不再发出
+            this._stopSequenceSilent(rt); // 断开后顺序发送停止
             // 断开时停止该监视器的周期发送，并广播状态（视口同步取消勾选）
             if (rt.periodic) {
               this._stopPeriodic(rt);
@@ -237,7 +262,9 @@ export class MonitorHost implements vscode.Disposable {
       pendingTerminalBytes: null,
       hexLogPending: '',
       triggers: meta.triggers.map((rule) => ({ ...rule })),
+      sequences: meta.sequences.map((row) => ({ ...row })),
       triggerTimers: new Map(),
+      sequence: null,
       periodicIntervalMs: 1000,
       periodic: null,
     });
@@ -386,13 +413,105 @@ export class MonitorHost implements vscode.Disposable {
     return hayText.includes(rule.trigger);
   }
 
-  /** 发送触发回复并回显（TRIGGER>> / TRIGGER HEX>>，与手动/周期 TX>> 区分，MCP 日志缓冲同步记录） */
-  private _fireTrigger(monitorId: string, rule: TriggerRule): void {
-    const rt = this._runtimes.get(monitorId);
+  /**
+   * 发送数据并按来源标签回显（`<label>>>` / `<label> HEX>>`，所有视口可见，
+   * MCP 日志缓冲同步记录）。label 例：TRIGGER / SEQ。
+   * 文本模式先解释 `\r` `\n` `\t` `\0` `\xNN` `\\` 转义再落串口（与手动/周期
+   * 发送一致），回显显示原始输入文本。
+   */
+  private _sendAndEchoLog(id: string, data: string, hex: boolean, label: string): void {
+    const rt = this._runtimes.get(id);
     if (!rt || !rt.manager.isConnected) { return; }
-    void rt.manager.send(rule.reply, rule.hex, rt.manager.config.lineEnding);
-    const body = rule.hex ? `TRIGGER HEX>> ${normalizeHexInput(rule.reply)}` : `TRIGGER>> ${rule.reply}`;
-    this._onEvent({ type: 'logLines', monitorId, lines: [body], kind: 'echo' });
+    void rt.manager.send(hex ? data : unescapeSendText(data), hex, rt.manager.config.lineEnding);
+    const body = hex ? `${label} HEX>> ${normalizeHexInput(data)}` : `${label}>> ${data}`;
+    this._onEvent({ type: 'logLines', monitorId: id, lines: [body], kind: 'echo' });
+  }
+
+  /** 发送触发回复并回显（TRIGGER>> / TRIGGER HEX>>，与手动/周期 TX>> 区分） */
+  private _fireTrigger(monitorId: string, rule: TriggerRule): void {
+    this._sendAndEchoLog(monitorId, rule.reply, rule.hex, 'TRIGGER');
+  }
+
+  /** 立即发送某条顺序数据并回显（SEQ>> / SEQ HEX>>；数据为空时忽略） */
+  sendSequenceRow(id: string, data: string, hex: boolean): void {
+    if (!data.trim()) { return; }
+    this._sendAndEchoLog(id, data, hex, 'SEQ');
+  }
+
+  /** 更新顺序发送行：写注册表（持久化）+ 同步运行时副本；结构变化时停止运行中的序列 */
+  setSequences(id: string, rows: SequenceRow[]): { rows: SequenceRow[]; structuralChange: boolean } {
+    const rt = this._runtimes.get(id);
+    const saved = this._registry.updateSequences(id, rows);
+    if (rt) {
+      rt.sequences = saved.rows.map((row) => ({ ...row }));
+      if (saved.structuralChange) {
+        this._stopSequence(rt, id);
+      }
+    }
+    return saved;
+  }
+
+  /** 启停顺序发送：按 order 升序逐行发送（order 0 的行不参与），断开/编辑规则时停止 */
+  runSequence(id: string, run: boolean, loop = false): void {
+    const rt = this._runtimes.get(id);
+    if (!rt) { return; }
+    if (!run) {
+      this._stopSequence(rt, id);
+      return;
+    }
+    if (rt.sequence) { return; } // 已在运行
+    const rows = rt.sequences
+      .filter((row) => row.order > 0 && row.data.trim())
+      .sort((a, b) => a.order - b.order);
+    if (rows.length === 0 || !rt.manager.isConnected) {
+      this._emitSequenceState(id, false);
+      return;
+    }
+    rt.sequence = { timer: null, index: 0, loop, rows };
+    this._emitSequenceState(id, true);
+    this._sequenceStep(id);
+  }
+
+  /** 顺序发送单步：发送当前行，按该行延时调度下一行；循环模式在末行后回到第一行 */
+  private _sequenceStep(id: string): void {
+    const rt = this._runtimes.get(id);
+    if (!rt || !rt.sequence) { return; }
+    if (!rt.manager.isConnected) {
+      this._stopSequence(rt, id);
+      return;
+    }
+    const { rows, index } = rt.sequence;
+    const row = rows[index];
+    this._sendAndEchoLog(id, row.data, row.hex, 'SEQ');
+    const nextIndex = index + 1;
+    const finished = nextIndex >= rows.length;
+    if (finished && !rt.sequence.loop) {
+      this._stopSequence(rt, id);
+      return;
+    }
+    rt.sequence.index = finished ? 0 : nextIndex;
+    rt.sequence.timer = setTimeout(() => {
+      if (!rt.sequence) { return; } // 已被停止
+      rt.sequence.timer = null;
+      this._sequenceStep(id);
+    }, row.delayMs);
+  }
+
+  /** 停止顺序发送并广播状态（视口 Run 按钮复位） */
+  private _stopSequence(rt: MonitorRuntime, id: string): void {
+    if (rt.sequence?.timer) { clearTimeout(rt.sequence.timer); }
+    rt.sequence = null;
+    this._emitSequenceState(id, false);
+  }
+
+  /** 静默停止（dispose/断开时用，不发广播） */
+  private _stopSequenceSilent(rt: MonitorRuntime): void {
+    if (rt.sequence?.timer) { clearTimeout(rt.sequence.timer); }
+    rt.sequence = null;
+  }
+
+  private _emitSequenceState(id: string, running: boolean): void {
+    this._onEvent({ type: 'sequenceState', monitorId: id, running });
   }
 
   private _emitPeriodicState(id: string, enabled: boolean, intervalMs: number): void {
@@ -494,4 +613,5 @@ export type MonitorHostEvent =
   | { type: 'periodicState'; monitorId: string; enabled: boolean; intervalMs: number }
   | {
       type: 'periodicTick'; monitorId: string; text: string; payload: string; hexSend: boolean; echo: boolean;
-    };
+    }
+  | { type: 'sequenceState'; monitorId: string; running: boolean };

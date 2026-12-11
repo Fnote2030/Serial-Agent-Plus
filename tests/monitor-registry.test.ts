@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MonitorRegistry, MonitorStorage, normalizeTriggerRules } from '../packages/serialagent-plus/src/monitor-registry';
+import { MonitorRegistry, MonitorStorage, normalizeTriggerRules, normalizeSequenceRows } from '../packages/serialagent-plus/src/monitor-registry';
 import { DEFAULT_CONFIG } from '../packages/serialagent-plus/src/types';
 
 function memoryStorage(initial: Record<string, unknown> = {}): MonitorStorage & { data: Map<string, unknown> } {
@@ -18,16 +18,44 @@ describe('normalizeTriggerRules', () => {
     }));
     const rules = normalizeTriggerRules(input);
     expect(rules).toHaveLength(20);
-    expect(rules[0]).toEqual({ id: 't1', enabled: true, hex: false, trigger: 't0', reply: 'OK', delayMs: 600000 });
+    expect(rules[0]).toEqual({ id: 't1', enabled: true, hex: false, trigger: 't0', reply: 'OK', delayMs: 600000, comment: '' });
     expect(rules[20]).toBeUndefined();
     expect(rules.every((rule) => rule.enabled === false || rule.enabled === true)).toBe(true);
   });
 
   it('keeps only the provided rows (sparse storage); the webview pads display rows', () => {
     expect(normalizeTriggerRules(null)).toEqual([]);
-    const rules = normalizeTriggerRules([{ enabled: true, trigger: 'x', reply: 'y' }]);
+    const rules = normalizeTriggerRules([{ enabled: true, trigger: 'x', reply: 'y', comment: '握手' }]);
     expect(rules).toHaveLength(1);
-    expect(rules[0]).toMatchObject({ id: 't1', enabled: true, trigger: 'x', reply: 'y', delayMs: 0 });
+    expect(rules[0]).toMatchObject({ id: 't1', enabled: true, trigger: 'x', reply: 'y', delayMs: 0, comment: '握手' });
+  });
+});
+
+describe('normalizeSequenceRows', () => {
+  it('caps rows at 20 and clamps order/delay; order 0 stays 0', () => {
+    const input = Array.from({ length: 25 }, (_, i) => ({
+      order: i + 1, hex: i % 2 === 0, data: `d${i}`, delayMs: 5000, comment: `c${i}`,
+    }));
+    const rows = normalizeSequenceRows(input);
+    expect(rows).toHaveLength(20);
+    expect(rows[0]).toEqual({ order: 1, hex: true, data: 'd0', delayMs: 5000, comment: 'c0' });
+    expect(rows[19].order).toBe(20);
+  });
+
+  it('coerces dirty fields: negative/invalid order becomes 0, huge delay clamps', () => {
+    const rows = normalizeSequenceRows([
+      { order: -5, data: 'x' },
+      { order: 'abc', data: 'y', delayMs: 999999999 },
+      { order: 1000, data: '', comment: 42 },
+    ]);
+    expect(rows[0]).toMatchObject({ order: 0, hex: false, data: 'x', delayMs: 0, comment: '' });
+    expect(rows[1]).toMatchObject({ order: 0, data: 'y', delayMs: 600000 });
+    expect(rows[2]).toMatchObject({ order: 999, data: '', comment: '' });
+  });
+
+  it('ignores non-array input', () => {
+    expect(normalizeSequenceRows(null)).toEqual([]);
+    expect(normalizeSequenceRows('nope')).toEqual([]);
   });
 });
 

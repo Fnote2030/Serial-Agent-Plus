@@ -157,6 +157,9 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           intervalMs: event.intervalMs,
         });
         break;
+      case 'sequenceState':
+        this.postMessage({ type: 'sequenceState', monitorId: event.monitorId, running: event.running });
+        break;
       case 'periodicTick': {
         if (event.echo) {
           // 周期发送回显行也进日志环：新视口回放时与已有视口一致
@@ -737,6 +740,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         config: rt.manager.config,
         sendHistory: rt.meta.sendHistory,
         triggers: rt.meta.triggers,
+        sequences: rt.meta.sequences,
         ui: this._uiStates.get(info.id) ?? null,
       };
     });
@@ -993,6 +997,29 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           break;
         }
 
+        case 'saveSequences': {
+          // 顺序发送行：注册表持久化（host 侧规整字段）后广播到所有视口；
+          // 结构变化（顺序号/HEX/数据增删改）时 host 已停止运行中的序列
+          if (!monitorId || !Array.isArray(data.sequences)) { break; }
+          const saved = this._host.setSequences(monitorId, data.sequences);
+          this.postMessage({ type: 'sequenceSync', monitorId, sequences: saved.rows });
+          break;
+        }
+
+        case 'sendSequenceRow': {
+          // 单击行发送：立即发送该行数据（SEQ>> 回显）
+          if (!monitorId) { break; }
+          this._host.sendSequenceRow(monitorId, String(data.data ?? ''), data.hex === true);
+          break;
+        }
+
+        case 'runSequence': {
+          // 启停顺序发送：host 侧逐行发送并广播运行状态（loop = 循环模式）
+          if (!monitorId) { break; }
+          this._host.runSequence(monitorId, data.run === true, data.loop === true);
+          break;
+        }
+
         case 'saveConfig': {
           if (data.config && monitorId) {
             const rt = this._host.runtime(monitorId);
@@ -1149,10 +1176,10 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       <div class="config-row">
         <label data-i18n="cfgFlow">${T('cfgFlow')}</label>
         <select id="flow-control-select" title="${T('flowTip')}" data-i18n-title="flowTip">
-          <option value="none" selected data-i18n="flowNone">${T('flowNone')}</option>
+          <option value="none" selected>None</option>
           <option value="rtscts">RTS/CTS</option>
           <option value="xon">XON/XOFF</option>
-          <option value="xoff" data-i18n="flowXoffOnly">${T('flowXoffOnly')}</option>
+          <option value="xoff">XOFF only</option>
         </select>
       </div>
     </div>
@@ -1223,6 +1250,21 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         </div>
         <div id="trigger-list" class="trigger-list"></div>
       </div>
+      <div class="advanced-section">
+        <div class="advanced-section-title">
+          <span id="sequence-section-title" data-i18n="sequenceSection">${T('sequenceSection')}</span>
+          <span id="sequence-info" class="codicon codicon-info advanced-info" title="${T('sequenceHint')}" data-i18n-title="sequenceHint"></span>
+          <span class="spacer"></span>
+          <label id="seq-cycle-label" class="option-item trigger-flag" title="${T('seqCycleTip')}" data-i18n-title="seqCycleTip">
+            <input type="checkbox" id="seq-cycle" />
+            <span data-i18n="seqCycle">${T('seqCycle')}</span>
+          </label>
+          <button id="btn-sequence-run" class="btn-secondary btn-compact advanced-title-btn" type="button">${T('sequenceRun')}</button>
+          <button id="btn-sequence-add" class="btn-secondary btn-compact advanced-title-btn" type="button" title="${T('seqAddTip')}" data-i18n-title="seqAddTip" data-i18n="seqAdd">${T('seqAdd')}</button>
+          <button id="btn-sequence-clear" class="btn-secondary btn-compact advanced-title-btn" type="button" title="${T('seqClearTip')}" data-i18n-title="seqClearTip" data-i18n="seqClear">${T('seqClear')}</button>
+        </div>
+        <div id="sequence-list" class="trigger-list"></div>
+      </div>
     </div>
 
   <div class="content-wrapper">
@@ -1259,7 +1301,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         <label class="option-item send-ending-option" title="${T('endTip')}" data-i18n-title="endTip">
           <span data-i18n="endLabel">${T('endLabel')}</span>
           <select id="line-ending-select">
-            <option value="none" selected data-i18n="endNone">${T('endNone')}</option>
+            <option value="none" selected>None</option>
             <option value="lf">LF</option>
             <option value="crlf">CRLF</option>
             <option value="cr">CR</option>

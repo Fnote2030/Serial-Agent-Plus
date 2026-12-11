@@ -134,6 +134,9 @@
   const advancedDisplayBtn = document.getElementById('btn-advanced-display');
   const displayAdvancedPanel = document.getElementById('display-advanced-panel');
   const triggerList = document.getElementById('trigger-list');
+  const sequenceList = document.getElementById('sequence-list');
+  const sequenceRunBtn = document.getElementById('btn-sequence-run');
+  const sequenceCycleInput = /** @type {HTMLInputElement | null} */ (document.getElementById('seq-cycle'));
 
   // ---- 面板 i18n（高级显示面板；语言由扩展按 serialagent-plus.language 推送）----
   const PanelI18n = /** @type {any} */ (window).PanelI18n;
@@ -152,6 +155,28 @@
     document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.title = t(el.getAttribute('data-i18n-title')); });
     document.querySelectorAll('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.getAttribute('data-i18n-ph')); });
     document.querySelectorAll('[data-i18n-aria]').forEach((el) => { el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria'))); });
+  }
+
+  /**
+   * 延时/周期类数值输入：滚轮步进 + 悬停自动聚焦（无需先点击）。
+   * 触发/顺序行的延时输入按 10ms 步长（动态行，滚动时按行内当前值调整）。
+   */
+  function bindDelayWheel(input, options) {
+    if (!input) { return; }
+    const min = options?.min ?? 0;
+    const max = options?.max ?? 600000;
+    const step = options?.step ?? 10;
+    input.addEventListener('mouseenter', () => {
+      input.focus({ preventScroll: true });
+    });
+    input.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      const current = parseInt(input.value, 10) || 0;
+      const next = event.deltaY > 0 ? current - step : current + step;
+      input.value = String(Math.max(min, Math.min(max, next)));
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, { passive: false });
   }
 
   let quickCommands = /** @type {QuickCommand[]} */ ([]);
@@ -185,17 +210,23 @@
    *             periodic: { enabled: boolean; intervalMs: number };
    *             snapshotRequested: boolean;
    *             triggers: TriggerRule[];
+   *             sequences: SequenceRow[];
+   *             sequenceRunning: boolean;
+   *             sequenceLoop: boolean;
    *             terminal: { liveLine: string; buffer: string; caret: number; deviceLine: string | null } }} MonitorBucket
    */
   /** @type {Object<string, MonitorBucket>} */
   const buckets = /** @type {Record<string, MonitorBucket>} */ ({});
 
   const TRIGGER_ROW_MAX = 20;
-  const TRIGGER_ROW_MIN = 3; // 展示默认行数（不足时补空行；保存后仍为实际行数）
+  const TRIGGER_ROW_MIN = 2; // 展示默认行数（不足时补空行；保存后仍为实际行数）
+  const SEQUENCE_ROW_MAX = 20;
+  const SEQUENCE_ROW_MIN = 2; // 展示默认行数（不足时补空行；保存后仍为实际行数）
+  const SEQUENCE_DELAY_DEFAULT = 1000; // 顺序发送行默认延时（ms）
 
   /** 空白触发行 */
   function emptyTriggerRow(id) {
-    return { id, enabled: false, hex: false, trigger: '', reply: '', delayMs: 0 };
+    return { id, enabled: false, hex: false, trigger: '', reply: '', delayMs: 0, comment: '' };
   }
 
   /** 规整宿主同步来的触发规则（行数/字段钳制，最多 20 行；不补默认行） */
@@ -211,6 +242,33 @@
         trigger: typeof row.trigger === 'string' ? row.trigger : '',
         reply: typeof row.reply === 'string' ? row.reply : '',
         delayMs: Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0,
+        comment: typeof row.comment === 'string' ? row.comment : '',
+      };
+    });
+  }
+
+  /**
+   * @typedef {{ order: number; hex: boolean; data: string; delayMs: number; comment: string }} SequenceRow
+   */
+
+  /** 空白顺序发送行（默认延时 1000ms） */
+  function emptySequenceRow() {
+    return { order: 0, hex: false, data: '', delayMs: SEQUENCE_DELAY_DEFAULT, comment: '' };
+  }
+
+  /** 规整宿主同步来的顺序发送行（行数/字段钳制，最多 20 行；不补默认行） */
+  function normalizeSequences(input) {
+    const rows = Array.isArray(input) ? input.slice(0, SEQUENCE_ROW_MAX) : [];
+    return rows.map((row) => {
+      if (!row || typeof row !== 'object') { return emptySequenceRow(); }
+      const order = Math.floor(Number(row.order));
+      const delayMs = Math.floor(Number(row.delayMs));
+      return {
+        order: Number.isFinite(order) && order > 0 ? Math.min(999, order) : 0,
+        hex: row.hex === true,
+        data: typeof row.data === 'string' ? row.data : '',
+        delayMs: Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0,
+        comment: typeof row.comment === 'string' ? row.comment : '',
       };
     });
   }
@@ -224,6 +282,9 @@
       config: null,
       ui: null,
       triggers: [],
+      sequences: [],
+      sequenceRunning: false,
+      sequenceLoop: false,
       connected: false,
       pendingSendAfterConnect: false,
       rxCount: 0,
@@ -677,7 +738,7 @@
     configToggleBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
-  /** 展开/收起高级显示配置面板（Encoding / Trigger Send），展开时按当前监视器重建触发行 */
+  /** 展开/收起高级显示配置面板（Encoding / 触发发送 / 顺序发送），展开时按当前监视器重建行 */
   function setAdvancedPanelOpen(open) {
     if (!displayAdvancedPanel) { return; }
     displayAdvancedPanel.classList.toggle('hidden', !open);
@@ -687,7 +748,10 @@
       chevron.classList.toggle('codicon-chevron-up', open);
       chevron.classList.toggle('codicon-chevron-down', !open);
     }
-    if (open) { renderTriggerList(); }
+    if (open) {
+      renderTriggerList();
+      renderSequenceList();
+    }
   }
 
   // ---- 触发模式发送（接收行包含触发内容 → 延时回复；10 行，每行独立生效/延时/HEX）----
@@ -780,6 +844,7 @@
       delayInput.step = '1';
       delayInput.value = String(rule.delayMs || 0);
       delayInput.title = t('triggerDelayTip');
+      bindDelayWheel(delayInput, { min: 0, max: 600000, step: 10 });
       delayInput.addEventListener('input', scheduleTriggerSave);
       rowEl.appendChild(delayInput);
 
@@ -787,6 +852,15 @@
       ms.className = 'trigger-unit';
       ms.textContent = 'ms';
       rowEl.appendChild(ms);
+
+      const commentInput = document.createElement('input');
+      commentInput.type = 'text';
+      commentInput.className = 'trigger-input row-comment';
+      commentInput.value = rule.comment || '';
+      commentInput.placeholder = t('commentPh');
+      commentInput.title = t('commentPh');
+      commentInput.addEventListener('input', scheduleTriggerSave);
+      rowEl.appendChild(commentInput);
 
       const deleteBtn = document.createElement('button');
       deleteBtn.type = 'button';
@@ -813,6 +887,7 @@
         trigger: rowEl.querySelector('.trigger-match')?.value ?? '',
         reply: rowEl.querySelector('.trigger-reply')?.value ?? '',
         delayMs: Math.max(0, Math.min(600000, delayMs)),
+        comment: rowEl.querySelector('.row-comment')?.value ?? '',
       };
     });
   }
@@ -881,6 +956,238 @@
     mutateTriggerRows(() => []);
   }
 
+  // ---- 顺序发送（按顺序号升序逐行发送，行间延时；0 = 不参与顺序，仅单击发送）----
+  let sequenceSaveTimer = null;
+
+  /** 按当前监视器的顺序发送行重建编辑界面；不足 SEQUENCE_ROW_MIN 行时补空行 */
+  function renderSequenceList() {
+    if (!sequenceList) { return; }
+    const saved = activeBucket().sequences;
+    const rows = saved.length >= SEQUENCE_ROW_MIN
+      ? saved
+      : [...saved, ...Array.from({ length: SEQUENCE_ROW_MIN - saved.length }, () => emptySequenceRow())];
+    sequenceList.innerHTML = '';
+    rows.forEach((row, index) => {
+      const rowEl = document.createElement('div');
+      // 顺序 0 = 不参与顺序发送：行灰显；非 0 = 激活（触发行用 trigger-row-enabled，顺序行用 seq-row-active）
+      rowEl.className = 'trigger-row seq-row' + (row.order > 0 ? ' seq-row-active' : '');
+      rowEl.dataset.sequenceIndex = String(index);
+
+      const orderInput = document.createElement('input');
+      orderInput.type = 'number';
+      orderInput.className = 'trigger-input seq-order';
+      orderInput.min = '0';
+      orderInput.max = '999';
+      orderInput.step = '1';
+      orderInput.value = String(row.order || 0);
+      orderInput.title = t('seqOrderTip');
+      orderInput.addEventListener('change', () => {
+        // 顺序号变化：立即保存并按"非 0 在前升序"重排展示
+        clampSequenceOrder(orderInput);
+        saveSequenceRows();
+        renderSequenceList();
+      });
+      rowEl.appendChild(orderInput);
+
+      const hexLabel = document.createElement('label');
+      hexLabel.className = 'option-item trigger-flag';
+      hexLabel.title = t('triggerHexTip');
+      const hexInput = document.createElement('input');
+      hexInput.type = 'checkbox';
+      hexInput.className = 'seq-hex';
+      hexInput.checked = row.hex;
+      hexInput.addEventListener('change', () => {
+        applySequenceRowPlaceholders(rowEl);
+        scheduleSequenceSave();
+      });
+      const hexText = document.createElement('span');
+      hexText.textContent = t('qcHex');
+      hexLabel.appendChild(hexInput);
+      hexLabel.appendChild(hexText);
+      rowEl.appendChild(hexLabel);
+
+      const dataInput = document.createElement('input');
+      dataInput.type = 'text';
+      dataInput.className = 'trigger-input trigger-match seq-data';
+      dataInput.value = row.data;
+      dataInput.title = t('seqDataTip');
+      dataInput.addEventListener('input', scheduleSequenceSave);
+      rowEl.appendChild(dataInput);
+
+      const delayInput = document.createElement('input');
+      delayInput.type = 'number';
+      delayInput.className = 'trigger-delay periodic-interval-input';
+      delayInput.min = '0';
+      delayInput.step = '1';
+      delayInput.value = String(row.delayMs || SEQUENCE_DELAY_DEFAULT);
+      delayInput.title = t('seqDelayTip');
+      bindDelayWheel(delayInput, { min: 0, max: 600000, step: 10 });
+      delayInput.addEventListener('input', scheduleSequenceSave);
+      rowEl.appendChild(delayInput);
+
+      const ms = document.createElement('span');
+      ms.className = 'trigger-unit';
+      ms.textContent = 'ms';
+      rowEl.appendChild(ms);
+
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'btn-secondary btn-compact seq-send';
+      sendBtn.textContent = t('send');
+      sendBtn.title = t('seqSendTip');
+      sendBtn.addEventListener('click', () => {
+        flushSequenceEdits();
+        const data = dataInput.value;
+        if (!data.trim()) { return; }
+        vscode.postMessage({ type: 'sendSequenceRow', monitorId: activeMonitorId, data, hex: hexInput.checked });
+      });
+      rowEl.appendChild(sendBtn);
+
+      const commentInput = document.createElement('input');
+      commentInput.type = 'text';
+      commentInput.className = 'trigger-input row-comment';
+      commentInput.value = row.comment || '';
+      commentInput.placeholder = t('commentPh');
+      commentInput.title = t('commentPh');
+      commentInput.addEventListener('input', scheduleSequenceSave);
+      rowEl.appendChild(commentInput);
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'trigger-row-delete';
+      deleteBtn.textContent = '\u00d7';
+      deleteBtn.title = t('triggerDeleteTip');
+      deleteBtn.addEventListener('click', () => { deleteSequenceRow(index); });
+      rowEl.appendChild(deleteBtn);
+
+      applySequenceRowPlaceholders(rowEl);
+      sequenceList.appendChild(rowEl);
+    });
+  }
+
+  function clampSequenceOrder(input) {
+    const value = Math.max(0, Math.min(999, parseInt(input.value, 10) || 0));
+    input.value = String(value);
+  }
+
+  function applySequenceRowPlaceholders(rowEl) {
+    const hex = rowEl.querySelector('.seq-hex')?.checked ?? false;
+    const dataInput = rowEl.querySelector('.seq-data');
+    if (dataInput) {
+      dataInput.placeholder = hex ? t('seqDataHexPh') : t('seqDataPh');
+    }
+  }
+
+  /** 按当前 DOM 行收集顺序发送行：顺序号非 0 的行排在前（升序），0 的行保持原位在后 */
+  function collectSequenceRowsFromDom() {
+    const rowEls = sequenceList ? Array.from(sequenceList.querySelectorAll('.trigger-row')) : [];
+    const rows = rowEls.map((rowEl) => {
+      const order = Math.max(0, Math.min(999, parseInt(rowEl.querySelector('.seq-order')?.value || '0', 10) || 0));
+      const delayMs = Math.max(
+        0,
+        Math.min(600000, parseInt(rowEl.querySelector('.trigger-delay')?.value || String(SEQUENCE_DELAY_DEFAULT), 10) || 0),
+      );
+      return {
+        order,
+        hex: rowEl.querySelector('.seq-hex')?.checked ?? false,
+        data: rowEl.querySelector('.seq-data')?.value ?? '',
+        delayMs,
+        comment: rowEl.querySelector('.row-comment')?.value ?? '',
+      };
+    });
+    // 顺序号非 0 的行"放在最前面"（按序号升序，同号保持录入顺序），0 的行保持原位
+    return [
+      ...rows.filter((row) => row.order > 0).sort((a, b) => a.order - b.order),
+      ...rows.filter((row) => row.order === 0),
+    ];
+  }
+
+  /** 编辑防抖上送 */
+  function scheduleSequenceSave() {
+    if (sequenceSaveTimer) { clearTimeout(sequenceSaveTimer); }
+    sequenceSaveTimer = setTimeout(() => {
+      sequenceSaveTimer = null;
+      saveSequenceRows();
+    }, 300);
+  }
+
+  /** 立即收集并保存当前顺序发送行 */
+  function saveSequenceRows() {
+    const bucket = activeBucket();
+    bucket.sequences = collectSequenceRowsFromDom();
+    vscode.postMessage({ type: 'saveSequences', monitorId: activeMonitorId, sequences: bucket.sequences });
+  }
+
+  /** 切换监视器/面板重建前冲刷未落盘的顺序编辑 */
+  function flushSequenceEdits() {
+    if (sequenceSaveTimer) {
+      clearTimeout(sequenceSaveTimer);
+      sequenceSaveTimer = null;
+    }
+    if (!sequenceList || sequenceList.children.length === 0) { return; }
+    const bucket = activeBucket();
+    const collected = collectSequenceRowsFromDom();
+    if (JSON.stringify(collected) !== JSON.stringify(bucket.sequences)) {
+      bucket.sequences = collected;
+      vscode.postMessage({ type: 'saveSequences', monitorId: activeMonitorId, sequences: collected });
+    }
+  }
+
+  /** 结构性操作（增删行）共用：冲刷防抖 → 修改 → 重建 → 立即上送 */
+  function mutateSequenceRows(mutate) {
+    if (!sequenceList) { return; }
+    flushSequenceEdits();
+    const bucket = activeBucket();
+    const rows = sequenceList.children.length > 0 ? collectSequenceRowsFromDom() : bucket.sequences.slice();
+    const next = mutate(rows.slice());
+    bucket.sequences = next;
+    renderSequenceList();
+    vscode.postMessage({ type: 'saveSequences', monitorId: activeMonitorId, sequences: next });
+  }
+
+  /** 新增一行（最多 20 行） */
+  function addSequenceRow() {
+    mutateSequenceRows((rows) => {
+      if (rows.length >= SEQUENCE_ROW_MAX) { return rows; }
+      rows.push(emptySequenceRow());
+      return rows;
+    });
+  }
+
+  /** 删除指定行；行数不足 SEQUENCE_ROW_MIN 时保留空行展示 */
+  function deleteSequenceRow(index) {
+    mutateSequenceRows((rows) => {
+      rows.splice(index, 1);
+      return rows;
+    });
+  }
+
+  /** 全删：清空全部顺序发送行（重建后按默认 3 空行展示） */
+  function clearSequenceRows() {
+    mutateSequenceRows(() => []);
+  }
+
+  /** 运行/停止按钮文字与配色随运行状态（语言切换时同样经此刷新） */
+  function updateSequenceRunButton() {
+    if (!sequenceRunBtn) { return; }
+    const running = !!activeBucket().sequenceRunning;
+    sequenceRunBtn.textContent = running ? t('sequenceStop') : t('sequenceRun');
+    sequenceRunBtn.classList.toggle('btn-run-active', running);
+    sequenceRunBtn.classList.remove('btn-danger');
+    sequenceRunBtn.classList.toggle('btn-secondary', !running);
+  }
+
+  /**
+   * 循环勾选与运行状态联动：
+   * - 运行中取消勾选 → 立即停止（松开运行键）
+   * - 运行中勾选 → 下一轮起循环生效（运行中的序列记录 loop，本轮照常走完）
+   * - 勾选状态持久在桶中，切换监视器/语言时随桶恢复
+   */
+  function syncSequenceLoopUi() {
+    if (sequenceCycleInput) { sequenceCycleInput.checked = !!activeBucket().sequenceLoop; }
+    updateSequenceRunButton();
+  }
+
   function bindAdvancedActions() {
     advancedDisplayBtn?.addEventListener('click', () => {
       const open = displayAdvancedPanel?.classList.contains('hidden') ?? false;
@@ -892,6 +1199,31 @@
     });
     document.getElementById('btn-trigger-clear')?.addEventListener('click', () => {
       clearTriggerRows();
+    });
+    document.getElementById('btn-sequence-add')?.addEventListener('click', () => {
+      addSequenceRow();
+    });
+    document.getElementById('btn-sequence-clear')?.addEventListener('click', () => {
+      clearSequenceRows();
+    });
+    sequenceCycleInput?.addEventListener('change', () => {
+      activeBucket().sequenceLoop = sequenceCycleInput.checked;
+      // 取消勾选时若正在运行：立即停止（运行键联动松开）
+      if (!sequenceCycleInput.checked && activeBucket().sequenceRunning) {
+        vscode.postMessage({ type: 'runSequence', monitorId: activeMonitorId, run: false });
+        return; // sequenceState 广播回来后统一刷新按钮
+      }
+      updateSequenceRunButton();
+    });
+    sequenceRunBtn?.addEventListener('click', () => {
+      flushSequenceEdits();
+      const running = !!activeBucket().sequenceRunning;
+      vscode.postMessage({
+        type: 'runSequence',
+        monitorId: activeMonitorId,
+        run: !running,
+        loop: sequenceCycleInput?.checked ?? false,
+      });
     });
   }
 
@@ -2002,6 +2334,31 @@
         break;
       }
 
+      case 'sequenceSync': {
+        // 任一视口修改顺序发送行后，扩展广播同步所有视口
+        if (!message.monitorId || !Array.isArray(message.sequences)) { break; }
+        const bucket = bucketFor(message.monitorId);
+        bucket.sequences = normalizeSequences(message.sequences);
+        if (
+          message.monitorId === activeMonitorId
+          && displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')
+          && !(sequenceList && sequenceList.contains(document.activeElement))
+        ) {
+          renderSequenceList();
+        }
+        break;
+      }
+
+      case 'sequenceState': {
+        // host 侧顺序发送运行状态（启停/断开自动停止）：所有视口按钮同步
+        if (!message.monitorId) { break; }
+        bucketFor(message.monitorId).sequenceRunning = !!message.running;
+        if (message.monitorId === activeMonitorId) {
+          syncSequenceLoopUi();
+        }
+        break;
+      }
+
       case 'language': {
         // 语言设置变更：静态文案重刷 + 动态区域重建（高级面板/触发行/历史/快捷指令等）
         if (message.language !== 'zh-cn' && message.language !== 'en') { break; }
@@ -2015,11 +2372,14 @@
         updateHistorySelect();
         renderQuickCommands();
         renderMonitors();
+        updateSequenceRunButton();
+        syncSequenceLoopUi();
         // 状态栏文字由 statusText 驱动；校验位缩写（None/Even/Odd/Mark/Space）保持英文原样
         const activeMetaInfo = monitors.find((m) => m.id === activeMonitorId);
         if (activeMetaInfo) { applyStatusText(bucketFor(activeMonitorId).statusText); }
         if (displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')) {
           renderTriggerList();
+          renderSequenceList();
         }
         break;
       }
@@ -2199,6 +2559,7 @@
             bucket.ui = info.ui || null;
             bucket.sendHistory = Array.isArray(info.sendHistory) ? info.sendHistory : [];
             bucket.triggers = normalizeTriggers(info.triggers);
+            bucket.sequences = normalizeSequences(info.sequences);
             if (info.connected) {
               bucket.connected = true;
               bucket.statusConnected = true;
@@ -2285,6 +2646,7 @@
     // 保存当前发送框草稿与表单配置到旧桶
     if (activeMonitorId) {
       flushTriggerEdits(); // 防抖窗口内的触发编辑先落盘（此时 activeMonitorId 还是旧监视器）
+      flushSequenceEdits(); // 顺序发送行同理
       const oldBucket = bucketFor(activeMonitorId);
       if (sendInput) { oldBucket.sendDraft = sendInput.value; }
       oldBucket.config = collectCurrentConfig();
@@ -2321,10 +2683,13 @@
     updateSendControlsDisabled();
     renderLogArea(true);
     renderMonitors();
-    // 高级面板展开中：按新监视器的触发规则重建行
+    // 高级面板展开中：按新监视器的触发/顺序行重建，运行按钮随该监视器状态
     if (displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')) {
       renderTriggerList();
+      renderSequenceList();
     }
+    updateSequenceRunButton();
+    syncSequenceLoopUi();
     requestMonitorSnapshot(id);
   }
 
@@ -2638,6 +3003,8 @@
   updateConnectionButtons();
   updateFreezeButton();
   updateEmptyState();
+  updateSequenceRunButton();
+  syncSequenceLoopUi();
   renderMonitors();
 
   // 消息监听已就绪：请求扩展补发初始状态（早于脚本就绪的 postMessage 会丢失，

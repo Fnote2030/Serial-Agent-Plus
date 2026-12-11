@@ -829,6 +829,15 @@ body {
   opacity: 0.55;
 }
 
+/* 顺序发送行：顺序 0 灰显（不参与顺序发送），非 0 激活 */
+.trigger-row.seq-row {
+  opacity: 1;
+}
+
+.trigger-row.seq-row:not(.seq-row-active) {
+  opacity: 0.55;
+}
+
 .trigger-row-enabled {
   opacity: 1;
 }
@@ -854,6 +863,12 @@ body {
   border-color: var(--vscode-focusBorder);
 }
 
+/* 行注释（触发/顺序行共用）：仅标注用途，窄列放行尾 */
+.row-comment {
+  flex: 0 1 110px !important;
+  opacity: 0.85;
+}
+
 .trigger-arrow {
   flex: none;
   opacity: 0.7;
@@ -862,6 +877,26 @@ body {
 .trigger-unit {
   flex: none;
   opacity: 0.8;
+}
+
+/* 顺序发送行：顺序号窄、发送按钮紧凑，其余与触发行共用 */
+.seq-order {
+  flex: 0 0 52px !important;
+  min-width: 0 !important;
+}
+
+.seq-send {
+  flex: none;
+}
+
+/* 运行中：Run 按钮换主按钮配色（蓝色），与发送按键一致 */
+.btn-run-active {
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+}
+
+.btn-run-active:hover {
+  background: var(--vscode-button-hoverBackground);
 }
 
 /* ---- 删除监视器确认弹层（× 按钮下方的小浮层）---- */

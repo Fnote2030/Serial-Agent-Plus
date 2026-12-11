@@ -15,6 +15,22 @@ export interface TriggerRule {
   reply: string;
   /** 触发后延时回复时间（ms，0 = 立即） */
   delayMs: number;
+  /** 注释（仅标注用途，不参与匹配与发送） */
+  comment: string;
+}
+
+/** 顺序发送行：按 order 升序执行，0 = 不参与顺序发送（仅单击发送） */
+export interface SequenceRow {
+  /** 顺序号（0 = 不参与顺序发送；非 0 升序执行，同号保持录入顺序） */
+  order: number;
+  /** true = 数据按 HEX 字节发送 */
+  hex: boolean;
+  /** 发送数据（HEX 模式为 hex 字节串） */
+  data: string;
+  /** 发送该行后等待的延时（ms，0 = 立即发下一行） */
+  delayMs: number;
+  /** 注释（仅标注用途，不发送） */
+  comment: string;
 }
 
 /** 单个 Serial Monitor 的元数据（不含运行时状态，可整体持久化） */
@@ -29,8 +45,10 @@ export interface MonitorMeta {
   config: SerialConfig;
   /** 该监视器独立的发送历史 */
   sendHistory: string[];
-  /** 该监视器独立的触发发送规则（固定 ≤ 10 行） */
+  /** 该监视器独立的触发发送规则（≤ 20 行） */
   triggers: TriggerRule[];
+  /** 该监视器独立的顺序发送行（≤ 20 行） */
+  sequences: SequenceRow[];
 }
 
 /** Registry 持久化适配器（globalState 或测试用内存实现） */
@@ -46,6 +64,7 @@ export interface RegistryEvents {
 
 export const MAX_MONITORS = 10;
 export const MAX_TRIGGER_RULES = 20;
+export const MAX_SEQUENCE_ROWS = 20;
 const MONITORS_KEY = 'monitors';
 const LEGACY_CONFIG_KEY = 'serialConfig';
 const LEGACY_SEND_HISTORY_KEY = 'sendHistory';
@@ -67,6 +86,24 @@ export function normalizeTriggerRules(input: unknown): TriggerRule[] {
       trigger: typeof row.trigger === 'string' ? row.trigger.slice(0, 256) : '',
       reply: typeof row.reply === 'string' ? row.reply.slice(0, 4096) : '',
       delayMs: Number.isFinite(delayMs) && delayMs > 0 ? Math.min(600000, delayMs) : 0,
+      comment: typeof row.comment === 'string' ? row.comment.slice(0, 128) : '',
+    };
+  });
+}
+
+/** 规整顺序发送行：裁剪条数/字段长度、钳制顺序号与延时（0 = 不参与顺序发送） */
+export function normalizeSequenceRows(input: unknown): SequenceRow[] {
+  if (!Array.isArray(input)) { return []; }
+  return input.slice(0, MAX_SEQUENCE_ROWS).map((raw) => {
+    const row = (raw ?? {}) as Partial<SequenceRow>;
+    const order = Math.floor(Number(row.order));
+    const delayMs = Math.floor(Number(row.delayMs));
+    return {
+      order: Number.isFinite(order) && order > 0 ? Math.min(999, order) : 0,
+      hex: row.hex === true,
+      data: typeof row.data === 'string' ? row.data.slice(0, 4096) : '',
+      delayMs: Number.isFinite(delayMs) && delayMs > 0 ? Math.min(600000, delayMs) : 0,
+      comment: typeof row.comment === 'string' ? row.comment.slice(0, 128) : '',
     };
   });
 }
@@ -136,6 +173,7 @@ export class MonitorRegistry {
       config: { ...DEFAULT_CONFIG },
       sendHistory: [],
       triggers: [],
+      sequences: [],
     };
     this._metas.push(meta);
     this._save();
@@ -197,7 +235,7 @@ export class MonitorRegistry {
     this._save();
   }
 
-  /** 更新某监视器触发发送规则并持久化（最多 10 行，字段已规整） */
+  /** 更新某监视器触发发送规则并持久化（最多 20 行，字段已规整） */
   updateTriggers(id: string, rules: TriggerRule[]): TriggerRule[] {
     const meta = this.get(id);
     if (!meta) {
@@ -206,6 +244,27 @@ export class MonitorRegistry {
     meta.triggers = normalizeTriggerRules(rules);
     this._save();
     return meta.triggers.map((rule) => ({ ...rule }));
+  }
+
+  /**
+   * 更新某监视器顺序发送行并持久化（最多 20 行，字段已规整）。
+   * @returns 行列表 + 结构是否变化（顺序号/HEX/数据/行数增删改会打断运行中的序列；
+   * 注释/延时编辑不打断——运行中的序列用启动时的行快照继续）
+   */
+  updateSequences(id: string, rows: SequenceRow[]): { rows: SequenceRow[]; structuralChange: boolean } {
+    const meta = this.get(id);
+    if (!meta) {
+      return { rows: [], structuralChange: false };
+    }
+    const before = meta.sequences;
+    meta.sequences = normalizeSequenceRows(rows);
+    this._save();
+    // 结构比较只含影响执行的字段（顺序号/HEX/数据/行数）；注释与延时编辑不打断运行
+    const shape = (rows: SequenceRow[]) => JSON.stringify(rows.map(({ order, hex, data }) => ({ order, hex, data })));
+    return {
+      rows: meta.sequences.map((row) => ({ ...row })),
+      structuralChange: shape(meta.sequences) !== shape(before),
+    };
   }
 
   /** 标题展示格式：1=Serial Monitor1 */
@@ -251,6 +310,7 @@ export class MonitorRegistry {
           config: { ...DEFAULT_CONFIG, ...(m.config ?? {}) },
           sendHistory: Array.isArray(m.sendHistory) ? m.sendHistory : [],
           triggers: normalizeTriggerRules(m.triggers),
+          sequences: normalizeSequenceRows(m.sequences),
         }));
       return;
     }
@@ -264,6 +324,7 @@ export class MonitorRegistry {
       config: { ...DEFAULT_CONFIG, ...(legacy ?? {}) },
       sendHistory: Array.isArray(legacyHistory) ? legacyHistory.slice(-50) : [],
       triggers: [],
+      sequences: [],
     }];
     void this._storage.update(MONITORS_KEY, this._metas);
   }
