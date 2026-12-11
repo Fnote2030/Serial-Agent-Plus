@@ -96,6 +96,25 @@ function createInteractiveWebview() {
   };
 }
 
+/** 跨视图测试共用的最小监视器运行时桩（overrides 深度并入 manager/session） */
+function createRuntime(overrides: Record<string, unknown> = {}) {
+  return {
+    meta: { id: 'm1', index: 1, name: 'Serial Monitor1', sendHistory: [] },
+    manager: {
+      config: { showTimestamp: false },
+      updateSettings: vi.fn(),
+      clearLog: vi.fn(),
+      resetCounters: vi.fn(),
+    },
+    session: {
+      snapshot: () => ({ liveLine: 'msh > ls', buffer: '', caret: 0, deviceLine: null }),
+      resetEditing: vi.fn(),
+      clearLive: vi.fn(),
+    },
+    ...overrides,
+  };
+}
+
 /** 最小 WebviewPanel 桩（标题/可见性与消息） */
 function createPanelStub() {
   const posted: Array<Record<string, any>> = [];
@@ -176,7 +195,7 @@ describe('SerialPanelProvider monitor layout', () => {
     expect(configDrawer).toContain('id="btn-refresh"');
     expect(configDrawer).toContain('id="baudrate-preset-select"');
     expect(configDrawer).toContain('id="baudrate-input"');
-    expect(configDrawer).toContain('<option value="">Custom</option>');
+    expect(configDrawer).toContain('<option value="" data-i18n="custom">Custom</option>');
     expect(configDrawer).toContain('<option value="4800">4800</option>');
     expect(configDrawer).toContain('<option value="9600">9600</option>');
     expect(configDrawer).toContain('<option value="115200" selected>115200</option>');
@@ -253,7 +272,7 @@ describe('SerialPanelProvider monitor layout', () => {
 
     expect(sendRow).toContain('id="line-ending-select"');
     expect(sendRow).toContain('id="opt-hex-send"');
-    expect(sendRow).toContain('<span>Hex</span>');
+    expect(sendRow).toContain('<span data-i18n="qcHex">HEX</span>');
     expect(sendRow).not.toContain('HEX Send');
   });
 
@@ -306,24 +325,6 @@ describe('SerialPanelProvider cross-view sync', () => {
     baudRate: 115200,
     parity: 'none',
   };
-
-  function createRuntime(overrides: Record<string, unknown> = {}) {
-    return {
-      meta: { id: 'm1', index: 1, name: 'Serial Monitor1', sendHistory: [] },
-      manager: {
-        config: { showTimestamp: false },
-        updateSettings: vi.fn(),
-        clearLog: vi.fn(),
-        resetCounters: vi.fn(),
-      },
-      session: {
-        snapshot: () => ({ liveLine: 'msh > ls', buffer: '', caret: 0, deviceLine: null }),
-        resetEditing: vi.fn(),
-        clearLive: vi.fn(),
-      },
-      ...overrides,
-    };
-  }
 
   it('replays buffered log lines and the terminal snapshot to a new view', async () => {
     const runtime = createRuntime({ manager: { config: { showTimestamp: true } } });
@@ -799,5 +800,89 @@ describe('SerialPanelProvider log export', () => {
     expect(text).toMatch(/^# Port\s+: COM3$/m);
     expect(text).toMatch(/^# Baud Rate\s+: 115200$/m);
     expect(text).toMatch(/^# Encoding\s+: GBK$/m);
+  });
+
+  it('localizes the log header labels via serialagent-plus.language (zh-cn)', async () => {
+    (vscode as any).__configStore.language = 'zh-cn';
+    try {
+      const runtime = {
+        meta: { id: 'm1', index: 1, name: 'Serial Monitor1', sendHistory: [] },
+        manager: {
+          config: { port: 'COM7', baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none', encoding: 'utf8', showTimestamp: false, hexMode: false, lineEnding: 'none', rxIdleWrapMs: 20, logBufferKB: 1024 },
+          isConnected: true,
+          currentPath: 'COM7',
+          currentBaudRate: 115200,
+          rxBytes: 0,
+          txBytes: 0,
+          updateSettings: vi.fn(),
+        },
+        session: { snapshot: () => ({ liveLine: '', buffer: '', caret: 0, deviceLine: null }) },
+      };
+      const provider = createProvider({
+        runtime: (id: string) => (id === 'm1' ? runtime : undefined),
+        registry: { get: () => ({ id: 'm1', index: 1, name: 'Serial Monitor1', config: runtime.manager.config }) },
+      });
+      vi.mocked(vscode.window.showSaveDialog).mockResolvedValue({ fsPath: '/tmp/out.log' } as any);
+
+      await (provider as any)._saveLogToFile('m1', ['data']);
+
+      const text = (vi.mocked(vscode.workspace.fs.writeFile).mock.calls[0][1] as Buffer).toString('utf8');
+      expect(text).toContain('# ===== Serial Agent Plus 日志 =====');
+      expect(text).toMatch(/^# 监视器\s+: 1=Serial Monitor1$/m);
+      expect(text).toMatch(/^# 连接状态\s+: 已连接$/m);
+      expect(text).toMatch(/^# 串口\s+: COM7$/m);
+      expect(text).toMatch(/^# 导出时间\s+: \d{4}-\d{2}-\d{2} /m);
+      expect(text).toContain('# ===== 日志数据 =====');
+      // 完成提示同样使用当前语言
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(
+        '[Serial Agent Plus] 日志已保存：/tmp/out.log',
+      );
+    } finally {
+      delete (vscode as any).__configStore.language;
+    }
+  });
+});
+
+describe('SerialPanelProvider send lineEnding', () => {
+  it('forwards the send-row line ending to manager.send (not the saved config default)', async () => {
+    const send = vi.fn(async () => true);
+    const runtime = createRuntime({
+      manager: {
+        config: { showTimestamp: false, lineEnding: 'none' },
+        updateSettings: vi.fn(),
+        clearLog: vi.fn(),
+        resetCounters: vi.fn(),
+        send,
+      },
+    });
+    const provider = createProvider({ runtime: (id: string) => (id === 'm1' ? runtime : undefined) });
+
+    const webview = createInteractiveWebview();
+    (provider as any)._setupWebviewMessageHandler(webview);
+    await webview.handlers[0]({
+      type: 'sendData', monitorId: 'm1', text: 'AT', hexSend: false, lineEnding: 'crlf',
+    });
+
+    expect(send).toHaveBeenCalledWith('AT', false, 'crlf');
+  });
+
+  it('falls back to the monitor config line ending when the row omits it', async () => {
+    const send = vi.fn(async () => true);
+    const runtime = createRuntime({
+      manager: {
+        config: { showTimestamp: false, lineEnding: 'lf' },
+        updateSettings: vi.fn(),
+        clearLog: vi.fn(),
+        resetCounters: vi.fn(),
+        send,
+      },
+    });
+    const provider = createProvider({ runtime: (id: string) => (id === 'm1' ? runtime : undefined) });
+
+    const webview = createInteractiveWebview();
+    (provider as any)._setupWebviewMessageHandler(webview);
+    await webview.handlers[0]({ type: 'sendData', monitorId: 'm1', text: 'AT', hexSend: false });
+
+    expect(send).toHaveBeenCalledWith('AT', false, 'lf');
   });
 });

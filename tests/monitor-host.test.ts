@@ -210,7 +210,7 @@ describe('MonitorHost trigger-mode send', () => {
 
     vi.advanceTimersByTime(500);
     expect(writes).toEqual(['AT+START']);
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['TX>> AT+START'], kind: 'echo' });
+    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['TRIGGER>> AT+START'], kind: 'echo' });
   });
 
   it('ignores disabled rules and rules without trigger or reply', () => {
@@ -252,7 +252,7 @@ describe('MonitorHost trigger-mode send', () => {
 
     // 0x5A 0xA5 经 fake 端口 toString('utf8') 后 0xA5 成为替换符
     expect(writes).toEqual([Buffer.from('5AA5', 'hex').toString('utf8')]);
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['TX HEX>> 5A A5'], kind: 'echo' });
+    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['TRIGGER HEX>> 5A A5'], kind: 'echo' });
   });
 
   it('matches text triggers while in HEX display mode by decoding the received bytes', () => {

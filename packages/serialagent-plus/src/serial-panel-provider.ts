@@ -12,6 +12,15 @@ const { normalizeHexInput } = require('../media/hex-format.js') as {
   normalizeHexInput: (text: string) => string;
 };
 
+// 与 webview 共用的面板 i18n（纯函数 UMD 模块）：高级显示面板 + 语言解析
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { resolveLanguage, t: panelT } = require('../media/i18n.js') as {
+  resolveLanguage: (setting: string, envLanguage: string | undefined) => 'zh-cn' | 'en';
+  t: (lang: 'zh-cn' | 'en', key: string) => string;
+};
+
+type PanelLanguage = 'zh-cn' | 'en';
+
 const DEFAULT_BAUDRATES = [
   4800, 9600, 19200, 38400, 57600, 74880,
   115200, 230400, 256000, 460800, 921600,
@@ -367,7 +376,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   public openMonitorInEditor(monitorId: string): void {
     const meta = this._host.registry.get(monitorId);
     if (!meta) {
-      vscode.window.showWarningMessage('[Serial Agent Plus] Monitor not found');
+      vscode.window.showWarningMessage(`[Serial Agent Plus] ${this._t('notifyMonitorNotFound')}`);
       return;
     }
     for (const [panel, mid] of this._panels) {
@@ -419,7 +428,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`[Serial Agent Plus] Scan failed: ${msg}`);
+      vscode.window.showErrorMessage(`[Serial Agent Plus] ${this._t('notifyScanFailed', [msg])}`);
     }
   }
 
@@ -441,6 +450,26 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     return Math.min(100000, floor);
   }
 
+  /** 读取语言设置（auto | zh-cn | en） */
+  private _readLanguageSetting(): 'auto' | 'zh-cn' | 'en' {
+    const value = vscode.workspace.getConfiguration('serialagent-plus').get<string>('language', 'auto');
+    return value === 'zh-cn' || value === 'en' ? value : 'auto';
+  }
+
+  /** 实际生效的面板语言：auto 依据 VS Code 显示语言（默认跟随系统语言环境）解析 */
+  private _effectiveLanguage(): PanelLanguage {
+    return resolveLanguage(this._readLanguageSetting(), vscode.env.language);
+  }
+
+  /** 扩展侧用户可见文案（通知/警告），随语言设置 */
+  private _t(key: string, replacements?: Array<string | number>): string {
+    let text = panelT(this._effectiveLanguage(), key);
+    if (replacements) {
+      replacements.forEach((value, i) => { text = text.replace(`{${i}}`, String(value)); });
+    }
+    return text;
+  }
+
   /** UI 行为开关（默认关闭，保持用户当前布局不被自动改变） */
   private _readUiOptions(): { collapseConfigOnConnect: boolean; confirmDeleteMonitor: boolean } {
     const config = vscode.workspace.getConfiguration('serialagent-plus');
@@ -460,6 +489,15 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   /** 设置变更：把 UI 开关同步到所有视口 */
   public handleUiOptionsChange(): void {
     this.postMessage({ type: 'uiOptions', ...this._readUiOptions() });
+  }
+
+  /**
+   * 语言设置变更：把生效语言推送到所有视口（高级面板即时切换）。
+   * 设置页的标题与说明为中英双语并列（平台限制：VS Code 只在启动时按
+   * 显示语言本地化设置页，无法随扩展设置动态切换），无需额外提示。
+   */
+  public handleLanguageChange(): void {
+    this.postMessage({ type: 'language', language: this._effectiveLanguage() });
   }
 
   /** 配置变化：同步所有监视器与已打开的 webview */
@@ -614,33 +652,34 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     return `serial-agent-plus-${segment}-${this._compactTimestamp(now)}.log`;
   }
 
-  /** 文件头部的串口信息（与日志正文一起保存，便于事后回溯连接参数） */
+  /** 文件头部的串口信息（与日志正文一起保存，便于事后回溯连接参数；标签随语言设置） */
   private _buildLogHeader(monitorId: string, lineCount: number, now: Date): string[] {
+    const t = (key: string) => panelT(this._effectiveLanguage(), key);
     const meta = this._host.registry.get(monitorId);
     const rt = this._host.runtime(monitorId);
     const cfg = rt?.manager.config;
     const connected = !!rt?.manager.isConnected;
     const port = (connected ? rt!.manager.currentPath : cfg?.port) || '(none)';
     const baudRate = (connected ? rt!.manager.currentBaudRate : cfg?.baudRate) || 0;
-    const frame = cfg ? `${cfg.dataBits}-${cfg.parity}-${cfg.stopBits}` : 'unknown';
+    const frame = cfg ? `${cfg.dataBits}-${cfg.parity}-${cfg.stopBits}` : t('logHeaderFrameUnknown');
 
     const rows: Array<[string, string]> = [
-      ['Monitor', meta ? `${meta.index}=${meta.name}` : monitorId || '(unknown)'],
-      ['Connection', connected ? 'Connected' : 'Disconnected'],
-      ['Port', String(port)],
-      ['Baud Rate', baudRate ? String(baudRate) : '(unknown)'],
-      ['Frame', frame],
-      ['Flow Control', cfg?.flowControl ?? 'none'],
-      ['Encoding', cfg?.encoding === 'gbk' ? 'GBK' : 'UTF-8'],
-      ['RX / TX', `${formatByteCount(rt?.manager.rxBytes ?? 0)} / ${formatByteCount(rt?.manager.txBytes ?? 0)}`],
-      ['Exported At', this._readableTimestamp(now)],
-      ['Log Lines', String(lineCount)],
+      [t('logHeaderMonitor'), meta ? `${meta.index}=${meta.name}` : monitorId || '(unknown)'],
+      [t('logHeaderConnection'), connected ? t('logHeaderConnected') : t('logHeaderDisconnected')],
+      [t('logHeaderPort'), String(port)],
+      [t('logHeaderBaudRate'), baudRate ? String(baudRate) : t('logHeaderBaudUnknown')],
+      [t('logHeaderFrame'), frame],
+      [t('logHeaderFlowControl'), cfg?.flowControl ?? 'none'],
+      [t('logHeaderEncoding'), cfg?.encoding === 'gbk' ? 'GBK' : 'UTF-8'],
+      [t('logHeaderRxTx'), `${formatByteCount(rt?.manager.rxBytes ?? 0)} / ${formatByteCount(rt?.manager.txBytes ?? 0)}`],
+      [t('logHeaderExportedAt'), this._readableTimestamp(now)],
+      [t('logHeaderLogLines'), String(lineCount)],
     ];
     const width = Math.max(...rows.map(([label]) => label.length));
     return [
-      '# ===== Serial Agent Plus log =====',
+      `# ${t('logHeaderTitle')}`,
       ...rows.map(([label, value]) => `# ${label.padEnd(width)} : ${value}`),
-      '# ===== log data =====',
+      `# ${t('logHeaderLogData')}`,
       '',
     ];
   }
@@ -669,7 +708,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     const header = this._buildLogHeader(monitorId, logLines.length, now);
     const content = `${[...header, ...logLines].join('\n')}\n`;
     await vscode.workspace.fs.writeFile(target, Buffer.from(content, 'utf8'));
-    vscode.window.showInformationMessage(`[Serial Agent Plus] Log saved: ${target.fsPath}`);
+    vscode.window.showInformationMessage(`[Serial Agent Plus] ${this._t('logSaved', [target.fsPath])}`);
   }
 
   private _initializeView(webview: vscode.Webview, monitorId?: string): void {
@@ -687,6 +726,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     // 初始状态只发给"这个"新视口：广播会让其它视口误切标签（如 activateMonitor）
     const send = (message: Record<string, unknown>) => { void webview.postMessage(message); };
 
+    send({ type: 'language', language: this._effectiveLanguage() });
     void this.refreshPortList({ forceFull: true, silent: true, target: webview });
 
     // 监视器列表 + 各自配置与发送历史（webview 按 monitorId 分桶恢复）
@@ -760,7 +800,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           if (this._host.registry.canCreate()) {
             this._host.createMonitor();
           } else {
-            vscode.window.showWarningMessage('[Serial Agent Plus] Monitor limit reached (10)');
+            vscode.window.showWarningMessage(`[Serial Agent Plus] ${this._t('notifyMonitorLimit')}`);
           }
           break;
         }
@@ -769,7 +809,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           // 确认（confirmDeleteMonitor 开启时）已在 webview 侧弹出完成，这里直接删除
           if (!this._host.registry.canDelete()) {
             // 最后一个监视器不可删除：警告通知（而不是塞进串口状态栏）
-            vscode.window.showWarningMessage('[Serial Agent Plus] At least one monitor must remain');
+            vscode.window.showWarningMessage(`[Serial Agent Plus] ${this._t('notifyOneMonitor')}`);
             break;
           }
           try {
@@ -800,7 +840,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           if (!rt) { break; }
           const { port, baudRate, dataBits, parity, stopBits, flowControl } = data;
           if (!port) {
-            vscode.window.showWarningMessage('[Serial Agent Plus] Please select a serial port first');
+            vscode.window.showWarningMessage(`[Serial Agent Plus] ${this._t('notifySelectPort')}`);
             return;
           }
           const currentCfg = rt.manager.config;
@@ -997,6 +1037,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   private _getHtmlForWebview(webview: vscode.Webview, panelMode = false): string {
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this._context.extensionUri, 'media', 'main.js'));
     const hexFormatUri = webview.asWebviewUri(vscode.Uri.joinPath(this._context.extensionUri, 'media', 'hex-format.js'));
+    const i18nUri = webview.asWebviewUri(vscode.Uri.joinPath(this._context.extensionUri, 'media', 'i18n.js'));
     const styleResetUri = webview.asWebviewUri(vscode.Uri.joinPath(this._context.extensionUri, 'media', 'reset.css'));
     const styleVSCodeUri = webview.asWebviewUri(vscode.Uri.joinPath(this._context.extensionUri, 'media', 'vscode.css'));
     const styleMainUri = webview.asWebviewUri(vscode.Uri.joinPath(this._context.extensionUri, 'media', 'main.css'));
@@ -1006,15 +1047,18 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         'node_modules', '@vscode', 'codicons', 'dist', 'codicon.css',
       ),
     );
+    // 高级显示面板静态文案按生效语言生成（动态触发行文案由 webview 按 i18n.js 渲染）
+    const lang = this._effectiveLanguage();
+    const T = (key: string) => panelT(lang, key);
 
     const nonce = getNonce();
     const baudratePresetOptions = [
-      '<option value="">Custom</option>',
+      `<option value="" data-i18n="custom">${T('custom')}</option>`,
       ...DEFAULT_BAUDRATES.map((baudrate) => `<option value="${baudrate}"${baudrate === 115200 ? ' selected' : ''}>${baudrate}</option>`),
     ].join('');
 
     return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${lang === 'zh-cn' ? 'zh-cn' : 'en'}">
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy"
@@ -1035,13 +1079,13 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       <div id="monitor-tabs-slider" class="monitor-tabs-slider" aria-hidden="true"><div class="monitor-tabs-slider-thumb"></div></div>
     <div class="monitor-tabs-scroll">
       <div id="monitor-tabs" class="monitor-tabs" aria-label="Serial monitors"></div>
-      <button id="btn-add-monitor" class="monitor-tabs-add" type="button" title="Add Serial Monitor (max 10)">&#43;</button>
+      <button id="btn-add-monitor" class="monitor-tabs-add" type="button" title="${T('addMonitorTip')}" data-i18n-title="addMonitorTip">&#43;</button>
     </div>
     </div>
     <div class="monitor-title-row">
-    <span id="monitor-name-title" class="monitor-title-row-name" title="1=Serial Monitor1 (double-click to rename)">1=Serial Monitor1</span>
+    <span id="monitor-name-title" class="monitor-title-row-name" title="${T('renameTip').replace('{0}', '1=Serial Monitor1')}">1=Serial Monitor1</span>
     <span class="spacer"></span>
-    <button id="btn-monitor-expand" class="monitor-row-btn" type="button" title="Open this monitor in the editor area">
+    <button id="btn-monitor-expand" class="monitor-row-btn" type="button" title="${T('expandTip')}" data-i18n-title="expandTip">
       <span class="codicon codicon-link-external" aria-hidden="true"></span>
     </button>
     </div>
@@ -1052,33 +1096,33 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       <span id="monitor-baud-chip" class="config-chip hidden"></span>
       <span id="monitor-parity-chip" class="config-chip hidden"></span>
       <span class="spacer"></span>
-      <span id="rx-count" class="counter" title="Received bytes">RX: 0</span>
-      <span id="tx-count" class="counter" title="Sent bytes">TX: 0</span>
-      <button id="btn-config-toggle" class="status-action-btn" type="button" title="Toggle serial port settings" aria-expanded="false">
-        <span class="config-toggle-icon" aria-hidden="true"></span>Config
+      <span id="rx-count" class="counter" title="${T('rxTip')}" data-i18n-title="rxTip">RX: 0</span>
+      <span id="tx-count" class="counter" title="${T('txTip')}" data-i18n-title="txTip">TX: 0</span>
+      <button id="btn-config-toggle" class="status-action-btn" type="button" title="${T('configTip')}" data-i18n-title="configTip" aria-expanded="false">
+        <span class="config-toggle-icon" aria-hidden="true"></span><span data-i18n="btnConfig">${T('btnConfig')}</span>
       </button>
-      <button id="btn-monitor-connect" class="status-action-btn status-action-primary" type="button" title="Toggle serial connection">Open</button>
+      <button id="btn-monitor-connect" class="status-action-btn status-action-primary" type="button" title="${T('connectTip')}" data-i18n-title="connectTip">${T('connectOpen')}</button>
     </div>
 
     <div id="serial-config-drawer" class="serial-config-drawer hidden">
     <div id="serial-config-section" class="panel-inner">
     <div class="config-section">
     <div class="config-row">
-      <label>Port</label>
+      <label data-i18n="cfgPort">${T('cfgPort')}</label>
       <div class="config-control">
-        <select id="port-select"><option value="">-- Refresh --</option></select>
-        <button id="btn-refresh" class="icon-btn" title="Refresh Ports">&#x21bb;</button>
+        <select id="port-select"><option value="" data-i18n="refreshOption">${T('refreshOption')}</option></select>
+        <button id="btn-refresh" class="icon-btn" title="${T('refreshTip')}" data-i18n-title="refreshTip">&#x21bb;</button>
       </div>
     </div>
     <div class="config-row">
-      <label>Baud</label>
+      <label data-i18n="cfgBaud">${T('cfgBaud')}</label>
       <div class="config-control">
-        <select id="baudrate-preset-select" title="Common baud rates">${baudratePresetOptions}</select>
-        <input id="baudrate-input" type="number" value="115200" min="1" title="Custom baud rate" />
+        <select id="baudrate-preset-select" title="${T('baudPresetTip')}" data-i18n-title="baudPresetTip">${baudratePresetOptions}</select>
+        <input id="baudrate-input" type="number" value="115200" min="1" title="${T('baudTip')}" data-i18n-title="baudTip" />
       </div>
     </div>
     <div class="config-row">
-      <label>Parity</label>
+      <label data-i18n="cfgParity">${T('cfgParity')}</label>
       <div class="config-control">
         <select id="parity-select">
           <option value="none" selected>None</option><option value="even">Even</option>
@@ -1089,26 +1133,26 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     </div>
     <div id="advanced-config" class="config-section">
       <div class="config-row">
-        <label>Data</label>
+        <label data-i18n="cfgData">${T('cfgData')}</label>
         <select id="databits-select">
           <option value="5">5</option><option value="6">6</option>
           <option value="7">7</option><option value="8" selected>8</option>
         </select>
       </div>
       <div class="config-row">
-        <label>Stop</label>
+        <label data-i18n="cfgStop">${T('cfgStop')}</label>
         <select id="stopbits-select">
           <option value="1" selected>1</option><option value="1.5">1.5</option>
           <option value="2">2</option>
         </select>
       </div>
       <div class="config-row">
-        <label>Flow</label>
-        <select id="flow-control-select" title="Flow control">
-          <option value="none" selected>None</option>
+        <label data-i18n="cfgFlow">${T('cfgFlow')}</label>
+        <select id="flow-control-select" title="${T('flowTip')}" data-i18n-title="flowTip">
+          <option value="none" selected data-i18n="flowNone">${T('flowNone')}</option>
           <option value="rtscts">RTS/CTS</option>
           <option value="xon">XON/XOFF</option>
-          <option value="xoff">XOFF only</option>
+          <option value="xoff" data-i18n="flowXoffOnly">${T('flowXoffOnly')}</option>
         </select>
       </div>
     </div>
@@ -1119,11 +1163,11 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     </div>
 
     <div class="log-toolbar">
-      <input id="log-search" class="log-search-input" type="text" placeholder="Search or filter logs" />
-      <button id="btn-freeze" class="btn-secondary btn-compact" type="button">Freeze</button>
-      <button id="btn-copy-log" class="btn-secondary btn-compact" type="button">Copy</button>
-      <button id="btn-save-log" class="btn-secondary btn-compact" type="button">Save</button>
-      <button id="btn-clear" class="btn-secondary btn-icon-compact" type="button" title="Clear logs" aria-label="Clear logs">
+      <input id="log-search" class="log-search-input" type="text" placeholder="${T('searchPh')}" data-i18n-ph="searchPh" />
+      <button id="btn-freeze" class="btn-secondary btn-compact" type="button" data-i18n="freeze">${T('freeze')}</button>
+      <button id="btn-copy-log" class="btn-secondary btn-compact" type="button" data-i18n="copy">${T('copy')}</button>
+      <button id="btn-save-log" class="btn-secondary btn-compact" type="button" data-i18n="save">${T('save')}</button>
+      <button id="btn-clear" class="btn-secondary btn-icon-compact" type="button" title="${T('clearTip')}" data-i18n-title="clearTip" aria-label="${T('clearTip')}" data-i18n-aria="clearTip">
         <svg class="btn-icon-svg clear-broom" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="currentColor">
           <path d="M14.854 1.146a.5.5 0 0 0-.707 0L9.476 5.817A3.5 3.5 0 0 0 4.653 6.19l-.684.639-2.675 1.216a.5.5 0 0 0-.285.809l6 6a.5.5 0 0 0 .443.138.5.5 0 0 0 .366-.245l1.212-2.667.686-.686A3.5 3.5 0 0 0 10.184 6.524l4.67-4.67a.5.5 0 0 0 0-.707ZM4.141 7.849l4.01 4.01-.808 1.777L2.364 8.657 4.141 7.849Zm4.609 3.194L4.969 7.263l.372-.347.012-.012A2.5 2.5 0 0 1 9.146 6.854a2.5 2.5 0 0 1-1.793 4.189h-.003Z"/>
         </svg>
@@ -1131,38 +1175,38 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     </div>
 
     <div class="options-bar">
-      <label class="option-item" title="Show timestamp on each line">
+      <label class="option-item" title="${T('optTimeTip')}" data-i18n-title="optTimeTip">
         <input type="checkbox" id="opt-timestamp" />
-        <span>Time</span>
+        <span data-i18n="optTime">${T('optTime')}</span>
       </label>
-      <label class="option-item" title="HEX display mode (received data)">
+      <label class="option-item" title="${T('optHexRecvTip')}" data-i18n-title="optHexRecvTip">
         <input type="checkbox" id="opt-hex" />
-        <span>HEX Recv</span>
+        <span data-i18n="optHexRecv">${T('optHexRecv')}</span>
       </label>
-      <label class="option-item send-ending-option" title="HEX display: wrap into a new line when the inter-byte gap exceeds this many ms (text display always waits for CR/LF)">
-        <span>Wrap</span>
+      <label class="option-item send-ending-option" title="${T('optWrapTip')}" data-i18n-title="optWrapTip">
+        <span data-i18n="optWrap">${T('optWrap')}</span>
         <input id="rx-idle-wrap-input" class="periodic-interval-input" type="number" min="1" step="1" value="20" />
         <span>ms</span>
       </label>
-      <label class="option-item" title="Echo sent data in log area">
+      <label class="option-item" title="${T('optEchoTip')}" data-i18n-title="optEchoTip">
         <input type="checkbox" id="opt-echo" checked />
-        <span>Echo</span>
+        <span data-i18n="optEcho">${T('optEcho')}</span>
       </label>
-      <label class="option-item" title="Follow the latest log lines automatically">
+      <label class="option-item" title="${T('optAutoScrollTip')}" data-i18n-title="optAutoScrollTip">
         <input type="checkbox" id="opt-auto-scroll" checked />
-        <span>Auto Scroll</span>
+        <span data-i18n="optAutoScroll">${T('optAutoScroll')}</span>
       </label>
-      <button id="btn-advanced-display" class="option-item btn-advanced-display" type="button" title="Advanced display settings: Encoding, Trigger Send" aria-expanded="false">
+      <button id="btn-advanced-display" class="option-item btn-advanced-display" type="button" title="${T('advancedTitleTip')}" data-i18n-title="advancedTitleTip" aria-expanded="false">
         <span class="codicon codicon-chevron-down advanced-chevron" aria-hidden="true"></span>
-        <span>Advanced</span>
+        <span class="advanced-btn-text" data-i18n="advancedTitle">${T('advancedTitle')}</span>
       </button>
     </div>
 
     <div id="display-advanced-panel" class="display-advanced-panel hidden">
       <div class="advanced-section">
-        <div class="advanced-section-title">Encoding</div>
-        <label class="option-item send-ending-option" title="Text encoding for RX log decode and TX encode">
-          <span>Encoding</span>
+        <div id="advanced-encoding-title" class="advanced-section-title" data-i18n="encodingSection">${T('encodingSection')}</div>
+        <label id="advanced-encoding-label" class="option-item send-ending-option" title="${T('encodingTip')}" data-i18n-title="encodingTip">
+          <span id="advanced-encoding-text" data-i18n="encodingSection">${T('encodingSection')}</span>
           <select id="encoding-select">
             <option value="utf8" selected>UTF-8</option>
             <option value="gbk">GBK</option>
@@ -1171,11 +1215,11 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       </div>
       <div class="advanced-section">
         <div class="advanced-section-title">
-          <span>Trigger Send</span>
-          <span class="advanced-section-hint">Received line contains the trigger content &rarr; delayed reply. HEX interprets both trigger and reply as hex bytes.</span>
+          <span id="trigger-section-title" data-i18n="triggerSection">${T('triggerSection')}</span>
+          <span id="trigger-info" class="codicon codicon-info advanced-info" title="${T('triggerHint')}" data-i18n-title="triggerHint"></span>
           <span class="spacer"></span>
-          <button id="btn-trigger-add" class="btn-secondary btn-compact advanced-title-btn" type="button" title="Add a trigger row (max 20)">+ Add</button>
-          <button id="btn-trigger-clear" class="btn-secondary btn-compact advanced-title-btn" type="button" title="Delete all trigger rows">Clear</button>
+          <button id="btn-trigger-add" class="btn-secondary btn-compact advanced-title-btn" type="button" title="${T('triggerAddTip')}" data-i18n-title="triggerAddTip" data-i18n="triggerAdd">${T('triggerAdd')}</button>
+          <button id="btn-trigger-clear" class="btn-secondary btn-compact advanced-title-btn" type="button" title="${T('triggerClearTip')}" data-i18n-title="triggerClearTip" data-i18n="triggerClear">${T('triggerClear')}</button>
         </div>
         <div id="trigger-list" class="trigger-list"></div>
       </div>
@@ -1183,60 +1227,60 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
 
   <div class="content-wrapper">
     <div class="log-section">
-      <div id="log-empty-state" class="empty-state">Waiting RX data...</div>
+      <div id="log-empty-state" class="empty-state" data-i18n="emptyState">${T('emptyState')}</div>
       <div id="log-area" class="log-area" tabindex="-1"></div>
     </div>
-    <div id="resize-handle" class="resize-handle" title="Drag to resize"></div>
+    <div id="resize-handle" class="resize-handle" title="${T('resizeTip')}" data-i18n-title="resizeTip"></div>
     <div class="send-section" id="send-section">
       <div class="quick-command-bar">
         <div id="quick-command-list" class="quick-command-list"></div>
       </div>
 
       <details id="quick-command-editor" class="quick-command-editor">
-        <summary>Manage Quick Commands</summary>
+        <summary data-i18n="qcManage">${T('qcManage')}</summary>
         <div class="quick-command-form">
-          <input id="quick-command-label" class="quick-command-input" type="text" placeholder="Label" />
-          <textarea id="quick-command-value" class="quick-command-input quick-command-value" rows="3" placeholder="Command value"></textarea>
-          <label class="option-item option-item-inline" title="Send the quick command as HEX bytes">
+          <input id="quick-command-label" class="quick-command-input" type="text" placeholder="${T('qcLabelPh')}" data-i18n-ph="qcLabelPh" />
+          <textarea id="quick-command-value" class="quick-command-input quick-command-value" rows="3" placeholder="${T('qcValuePh')}" data-i18n-ph="qcValuePh"></textarea>
+          <label class="option-item option-item-inline" title="${T('qcHexTip')}" data-i18n-title="qcHexTip">
             <input type="checkbox" id="quick-command-hex" />
-            <span>HEX</span>
+            <span data-i18n="qcHex">${T('qcHex')}</span>
           </label>
-          <button id="btn-quick-command-save" class="btn-secondary btn-compact" type="button">Save</button>
-          <button id="btn-quick-command-reset" class="btn-secondary btn-compact" type="button">Reset</button>
+          <button id="btn-quick-command-save" class="btn-secondary btn-compact" type="button" data-i18n="qcSave">${T('qcSave')}</button>
+          <button id="btn-quick-command-reset" class="btn-secondary btn-compact" type="button" data-i18n="qcReset">${T('qcReset')}</button>
         </div>
         <div id="quick-command-manage-list" class="quick-command-manage-list"></div>
       </details>
 
       <div class="send-options-row">
-        <label class="option-item" title="Send data as HEX bytes">
+        <label class="option-item" title="${T('hexSendTip')}" data-i18n-title="hexSendTip">
           <input type="checkbox" id="opt-hex-send" />
-          <span>Hex</span>
+          <span data-i18n="qcHex">${T('qcHex')}</span>
         </label>
-        <label class="option-item send-ending-option" title="Line ending for send">
-          <span>End</span>
+        <label class="option-item send-ending-option" title="${T('endTip')}" data-i18n-title="endTip">
+          <span data-i18n="endLabel">${T('endLabel')}</span>
           <select id="line-ending-select">
-            <option value="none" selected>None</option>
+            <option value="none" selected data-i18n="endNone">${T('endNone')}</option>
             <option value="lf">LF</option>
             <option value="crlf">CRLF</option>
             <option value="cr">CR</option>
           </select>
         </label>
         <div class="history-dropdown" id="history-dropdown">
-          <button class="history-toggle" id="history-toggle" type="button">-- History --</button>
+          <button class="history-toggle" id="history-toggle" type="button" data-i18n="historyToggle">${T('historyToggle')}</button>
           <div class="history-menu" id="history-menu"></div>
         </div>
-        <div class="cycle-group" title="Periodically resend the current send box content">
+        <div class="cycle-group" title="${T('cycleTip')}" data-i18n-title="cycleTip">
           <label class="option-item">
             <input type="checkbox" id="opt-periodic-send" />
-            <span>Cycle</span>
+            <span data-i18n="cycle">${T('cycle')}</span>
           </label>
-          <input id="periodic-interval-input" class="periodic-interval-input" type="number" min="10" step="10" value="1000" title="Periodic interval in ms (min 10)" />
+          <input id="periodic-interval-input" class="periodic-interval-input" type="number" min="10" step="10" value="1000" title="${T('cycleIntervalTip')}" data-i18n-title="cycleIntervalTip" />
           <span class="periodic-unit">ms</span>
         </div>
-        <button id="btn-send" class="btn-send">Send</button>
+        <button id="btn-send" class="btn-send" data-i18n="send">${T('send')}</button>
       </div>
       <div class="send-input-row">
-        <textarea id="send-input" rows="3" placeholder="Send data... (Ctrl+Enter to send)"></textarea>
+        <textarea id="send-input" rows="3" placeholder="${T('sendPh')}" data-i18n-ph="sendPh"></textarea>
       </div>
     </div>
     </div>
@@ -1245,6 +1289,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   </div>
 
   <script nonce="${nonce}" src="${hexFormatUri}"></script>
+  <script nonce="${nonce}" src="${i18nUri}"></script>
   <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;

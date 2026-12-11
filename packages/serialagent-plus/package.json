@@ -156,7 +156,7 @@
           "type": "boolean",
           "default": true,
           "scope": "machine",
-          "markdownDescription": "Automatically refresh the serial port list while the Serial Agent Plus panel is visible."
+          "markdownDescription": "Serial Agent Plus 面板可见时自动刷新串口列表。\n\nAutomatically refresh the serial port list while the Serial Agent Plus panel is visible."
         },
         "serialagent-plus.portRefreshIntervalMs": {
           "type": "number",
@@ -164,14 +164,14 @@
           "minimum": 1000,
           "maximum": 30000,
           "scope": "machine",
-          "markdownDescription": "Polling interval in milliseconds when port auto-refresh is enabled and the panel is visible."
+          "markdownDescription": "启用串口自动刷新且面板可见时的轮询间隔（毫秒）。\n\nPolling interval in milliseconds when port auto-refresh is enabled and the panel is visible."
         },
         "serialagent-plus.portRefreshMetadataIntervalMs": {
           "type": "number",
           "default": 30000,
           "minimum": 5000,
           "scope": "machine",
-          "markdownDescription": "On Windows, how often to refresh friendly port names via PowerShell. Port add/remove is still detected at the faster polling interval."
+          "markdownDescription": "Windows 上通过 PowerShell 刷新端口友好名称的频率；端口增减仍按更快的轮询间隔检测。\n\nOn Windows, how often to refresh friendly port names via PowerShell. Port add/remove is still detected at the faster polling interval."
         },
         "serialagent-plus.logBufferKB": {
           "type": "number",
@@ -179,7 +179,7 @@
           "minimum": 1,
           "maximum": 10240,
           "scope": "machine",
-          "markdownDescription": "Log buffer cap in KB (total UTF-8 bytes, oldest lines dropped first). Shared by the log view and the extension log buffer used by Save Log / MCP `read_serial_log`."
+          "markdownDescription": "日志缓冲上限（KB，按 UTF-8 总字节数计，超出时从最旧端丢弃）。日志区显示与扩展日志缓冲（Save Log / MCP `read_serial_log` 回看）共用。\n\nLog buffer cap in KB (total UTF-8 bytes, oldest lines dropped first). Shared by the log view and the extension log buffer used by Save Log / MCP `read_serial_log`."
         },
         "serialagent-plus.logRenderLines": {
           "type": "number",
@@ -187,32 +187,48 @@
           "minimum": 0,
           "maximum": 100000,
           "scope": "window",
-          "markdownDescription": "Maximum number of log lines kept as DOM nodes in the log area (protects the UI from rebuilding thousands of lines at once). `0` renders every line still kept in the log buffer — identical to the Copy/Save data, but may slow the panel down with very large logs. Default 1000."
+          "markdownDescription": "日志区以 DOM 节点保留的最大行数（防止一次性重建数千行导致界面卡顿）。`0` 表示渲染日志缓冲内保留的全部行——与复制/保存的数据一致，但超大日志时可能卡顿。默认 1000。\n\nMaximum number of log lines kept as DOM nodes in the log area (protects the UI from rebuilding thousands of lines at once). `0` renders every line still kept in the log buffer — identical to the Copy/Save data, but may slow the panel down with very large logs. Default 1000."
         },
         "serialagent-plus.monitorOpenTarget": {
           "type": "string",
           "default": "active",
           "enum": ["active", "beside"],
+          "enumDescriptions": [
+            "Active：复用当前编辑器组 / Active: reuse the current editor group",
+            "Beside：在右侧新建编辑器组 / Beside: open a new editor group to the right"
+          ],
           "scope": "machine",
-          "markdownDescription": "Where a Serial Monitor opens in the editor area: `active` reuses the current editor group, `beside` opens a new group to the right."
+          "markdownDescription": "Serial Monitor 在编辑器区的打开位置：`active` 复用当前编辑器组，`beside` 在右侧新建编辑器组。\n\nWhere a Serial Monitor opens in the editor area: `active` reuses the current editor group, `beside` opens a new group to the right."
+        },
+        "serialagent-plus.language": {
+          "type": "string",
+          "default": "auto",
+          "enum": ["auto", "zh-cn", "en"],
+          "enumDescriptions": [
+            "自动：跟随系统 / VS Code 显示语言 · Auto: follow the system / VS Code display language",
+            "中文（简体）· Chinese (Simplified)",
+            "English · 英文"
+          ],
+          "scope": "window",
+          "markdownDescription": "扩展自身界面文字的语言：`auto` 跟随系统 / VS Code 显示语言。\n\nLanguage for all of the extension's own UI texts: `auto` follows the system / VS Code display language."
         },
         "serialagent-plus.collapseConfigOnConnect": {
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "markdownDescription": "Collapse the serial Config drawer automatically when a monitor changes from disconnected to connected. Off by default so opening a port never changes your layout."
+          "markdownDescription": "监视器从断开变为已连接时自动收起串口 Config 抽屉。默认关闭：打开串口不会改变你的布局。\n\nCollapse the serial Config drawer automatically when a monitor changes from disconnected to connected. Off by default so opening a port never changes your layout."
         },
         "serialagent-plus.confirmDeleteMonitor": {
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "markdownDescription": "Show a modal confirmation dialog before deleting a serial monitor from the panel (the monitor's saved serial config is removed with it). Off by default."
+          "markdownDescription": "删除串口监视器前，在该监视器标签的关闭按钮旁弹出确认浮层（删除会一并移除其保存的串口配置）。默认关闭。\n\nShow a confirmation popover next to the monitor tab's close button before deleting a serial monitor (its saved serial config is removed with it). Off by default."
         },
         "serialagent-plus.autoConnectOnStartup": {
           "type": "boolean",
           "default": false,
           "scope": "machine",
-          "markdownDescription": "On startup, automatically open the serial port saved for each monitor. Only ports that are still available are connected; monitors whose device is gone stay disconnected with the saved port cleared. Off by default."
+          "markdownDescription": "启动时自动连接各监视器保存的串口。仅连接设备仍在线的端口；设备已移除的监视器保持断开并清空保存的端口。默认关闭。\n\nOn startup, automatically open the serial port saved for each monitor. Only ports that are still available are connected; monitors whose device is gone stay disconnected with the saved port cleared. Off by default."
         }
       }
     },

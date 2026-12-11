@@ -775,6 +775,14 @@ body {
   opacity: 0.8;
 }
 
+/* 悬停显示的说明图标（Trigger Send 标题右侧；文案在 title 提示中） */
+.advanced-info {
+  flex: none;
+  font-size: 12px;
+  opacity: 0.75;
+  cursor: help;
+}
+
 .advanced-title-btn {
   flex: none;
   font-weight: 400;

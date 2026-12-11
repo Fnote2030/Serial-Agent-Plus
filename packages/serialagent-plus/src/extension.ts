@@ -222,6 +222,9 @@ export function activate(context: vscode.ExtensionContext) {
       ) {
         provider.handleUiOptionsChange();
       }
+      if (event.affectsConfiguration('serialagent-plus.language')) {
+        provider.handleLanguageChange();
+      }
     }),
   );
 }

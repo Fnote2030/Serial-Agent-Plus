@@ -386,12 +386,12 @@ export class MonitorHost implements vscode.Disposable {
     return hayText.includes(rule.trigger);
   }
 
-  /** 发送触发回复并回显（TX>> / TX HEX>>，所有视口可见，MCP 日志缓冲同步记录） */
+  /** 发送触发回复并回显（TRIGGER>> / TRIGGER HEX>>，与手动/周期 TX>> 区分，MCP 日志缓冲同步记录） */
   private _fireTrigger(monitorId: string, rule: TriggerRule): void {
     const rt = this._runtimes.get(monitorId);
     if (!rt || !rt.manager.isConnected) { return; }
     void rt.manager.send(rule.reply, rule.hex, rt.manager.config.lineEnding);
-    const body = rule.hex ? `TX HEX>> ${normalizeHexInput(rule.reply)}` : `TX>> ${rule.reply}`;
+    const body = rule.hex ? `TRIGGER HEX>> ${normalizeHexInput(rule.reply)}` : `TRIGGER>> ${rule.reply}`;
     this._onEvent({ type: 'logLines', monitorId, lines: [body], kind: 'echo' });
   }
 

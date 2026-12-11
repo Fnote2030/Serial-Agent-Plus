@@ -135,6 +135,25 @@
   const displayAdvancedPanel = document.getElementById('display-advanced-panel');
   const triggerList = document.getElementById('trigger-list');
 
+  // ---- 面板 i18n（高级显示面板；语言由扩展按 serialagent-plus.language 推送）----
+  const PanelI18n = /** @type {any} */ (window).PanelI18n;
+  let panelLanguage = 'en';
+  function t(key) {
+    if (!PanelI18n || typeof PanelI18n.t !== 'function') { return key; }
+    return PanelI18n.t(panelLanguage, key);
+  }
+
+  /**
+   * 应用静态 HTML 文案：模板里带 data-i18n* 的元素按当前语言刷新
+   * （text / title / placeholder / aria-label 各自独立，便于只标注可翻译项）。
+   */
+  function applyStaticI18n() {
+    document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.getAttribute('data-i18n')); });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.title = t(el.getAttribute('data-i18n-title')); });
+    document.querySelectorAll('[data-i18n-ph]').forEach((el) => { el.placeholder = t(el.getAttribute('data-i18n-ph')); });
+    document.querySelectorAll('[data-i18n-aria]').forEach((el) => { el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria'))); });
+  }
+
   let quickCommands = /** @type {QuickCommand[]} */ ([]);
   let editingQuickCommandId = '';
   let frozenLog = false;
@@ -243,6 +262,9 @@
   // 编辑器面板视图（body.panel-view）：隐藏标签栏、不跟随新建切换（见 applyMonitors）
   window.__isPanelView = document.body.classList.contains('panel-view');
 
+  // 初始静态文案按当前语言刷新（language 消息到达后再次刷新）
+  applyStaticI18n();
+
   bindSerialActions();
   bindLogActions();
   bindAdvancedActions();
@@ -277,10 +299,8 @@
     if (previousState.configDrawerOpen) {
       setConfigDrawerOpen(true);
     }
-    // 高级显示配置面板同理
-    if (previousState.advancedOpen) {
-      setAdvancedPanelOpen(true);
-    }
+    // 高级显示配置面板：仅恢复明确展开过的状态（首次安装/无状态时保持默认关闭）
+    setAdvancedPanelOpen(previousState.advancedOpen === true);
     updateSendPlaceholder();
   }
 
@@ -675,8 +695,8 @@
 
   function triggerRowPlaceholders(hex) {
     return hex
-      ? { trigger: 'Trigger HEX (e.g. 41 42)', reply: 'Reply HEX (e.g. 4F 4B)' }
-      : { trigger: 'Trigger text (contains match)', reply: 'Reply text' };
+      ? { trigger: t('triggerMatchHexPh'), reply: t('triggerReplyHexPh') }
+      : { trigger: t('triggerMatchPh'), reply: t('triggerReplyPh') };
   }
 
   function applyTriggerRowPlaceholders(rowEl) {
@@ -703,7 +723,7 @@
 
       const enabledLabel = document.createElement('label');
       enabledLabel.className = 'option-item trigger-flag';
-      enabledLabel.title = 'Enable this trigger rule';
+      enabledLabel.title = t('triggerEnabledTip');
       const enabledInput = document.createElement('input');
       enabledInput.type = 'checkbox';
       enabledInput.className = 'trigger-enabled';
@@ -717,7 +737,7 @@
 
       const hexLabel = document.createElement('label');
       hexLabel.className = 'option-item trigger-flag';
-      hexLabel.title = 'HEX mode: trigger and reply are interpreted as hex bytes (e.g. 41 42)';
+      hexLabel.title = t('triggerHexTip');
       const hexInput = document.createElement('input');
       hexInput.type = 'checkbox';
       hexInput.className = 'trigger-hex';
@@ -727,7 +747,7 @@
         scheduleTriggerSave();
       });
       const hexText = document.createElement('span');
-      hexText.textContent = 'HEX';
+      hexText.textContent = t('triggerHexLabel');
       hexLabel.appendChild(hexInput);
       hexLabel.appendChild(hexText);
       rowEl.appendChild(hexLabel);
@@ -736,7 +756,7 @@
       matchInput.type = 'text';
       matchInput.className = 'trigger-input trigger-match';
       matchInput.value = rule.trigger;
-      matchInput.title = 'Trigger content: received lines containing it fire this rule';
+      matchInput.title = t('triggerMatchTip');
       matchInput.addEventListener('input', scheduleTriggerSave);
       rowEl.appendChild(matchInput);
 
@@ -749,7 +769,7 @@
       replyInput.type = 'text';
       replyInput.className = 'trigger-input trigger-reply';
       replyInput.value = rule.reply;
-      replyInput.title = 'Reply content sent after the delay';
+      replyInput.title = t('triggerReplyTip');
       replyInput.addEventListener('input', scheduleTriggerSave);
       rowEl.appendChild(replyInput);
 
@@ -759,7 +779,7 @@
       delayInput.min = '0';
       delayInput.step = '1';
       delayInput.value = String(rule.delayMs || 0);
-      delayInput.title = 'Delay before sending the reply (ms, 0 = immediate)';
+      delayInput.title = t('triggerDelayTip');
       delayInput.addEventListener('input', scheduleTriggerSave);
       rowEl.appendChild(delayInput);
 
@@ -772,7 +792,7 @@
       deleteBtn.type = 'button';
       deleteBtn.className = 'trigger-row-delete';
       deleteBtn.textContent = '\u00d7';
-      deleteBtn.title = 'Delete this row';
+      deleteBtn.title = t('triggerDeleteTip');
       deleteBtn.addEventListener('click', () => { deleteTriggerRow(index); });
       rowEl.appendChild(deleteBtn);
 
@@ -1116,7 +1136,7 @@
   function updateConnectionButtons() {
     const bucket = activeBucket();
     if (monitorConnectBtn) {
-      monitorConnectBtn.textContent = bucket.connected ? 'Close' : 'Open';
+      monitorConnectBtn.textContent = bucket.connected ? t('connectClose') : t('connectOpen');
       monitorConnectBtn.classList.toggle('status-action-primary', !bucket.connected);
       monitorConnectBtn.classList.toggle('status-action-danger', bucket.connected);
     }
@@ -1252,7 +1272,7 @@
       // 清空选择：补一个空占位项，避免下拉默认展示第一个设备
       const placeholder = document.createElement('option');
       placeholder.value = '';
-      placeholder.textContent = '-- Select port --';
+      placeholder.textContent = t('selectPort');
       placeholder.dataset.portPlaceholder = '1';
       portSelect.insertBefore(placeholder, portSelect.firstChild);
       portSelect.value = '';
@@ -1262,7 +1282,7 @@
     if (!exists) {
       const missing = document.createElement('option');
       missing.value = port;
-      missing.textContent = `${port} (not available)`;
+      missing.textContent = `${port} ${t('notAvailable')}`;
       missing.dataset.portMissing = '1';
       portSelect.insertBefore(missing, portSelect.firstChild);
     }
@@ -1438,12 +1458,12 @@
 
       const meta = document.createElement('div');
       meta.className = 'quick-command-manage-meta';
-      meta.textContent = `${command.label} · ${command.hexSend ? 'HEX' : 'Text'} · ${command.value}`;
+      meta.textContent = `${command.label} · ${command.hexSend ? t('qcHex') : t('qcText')} · ${command.value}`;
 
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'btn-secondary btn-compact';
-      editBtn.textContent = 'Edit';
+      editBtn.textContent = t('qcEdit');
       editBtn.addEventListener('click', () => {
         editingQuickCommandId = command.id;
         if (quickCommandLabelInput) { quickCommandLabelInput.value = command.label; }
@@ -1454,7 +1474,7 @@
       const deleteBtn = document.createElement('button');
       deleteBtn.type = 'button';
       deleteBtn.className = 'btn-secondary btn-compact';
-      deleteBtn.textContent = 'Delete';
+      deleteBtn.textContent = t('qcDelete');
       deleteBtn.addEventListener('click', () => {
         quickCommands = quickCommands.filter((item) => item.id !== command.id);
         persistQuickCommands();
@@ -1487,8 +1507,8 @@
       return;
     }
     sendInput.placeholder = optHexSend?.checked
-      ? 'HEX: 41 42 0D 0A (Ctrl+Enter to send)'
-      : 'Send data... (Ctrl+Enter to send)';
+        ? t('sendHexPh')
+        : t('sendPh');
   }
 
   function doSend(selectAfterSend = true) {
@@ -1524,7 +1544,7 @@
       return;
     }
     const payload = hexSend ? text : unescapeSendText(text);
-    vscode.postMessage({ type: 'sendData', monitorId, text: payload, hexSend });
+    vscode.postMessage({ type: 'sendData', monitorId, text: payload, hexSend, lineEnding: lineEndingSelect?.value || 'none' });
 
     if (monitorId === activeMonitorId && optEcho?.checked) {
       const tsPrefix = optTimestamp?.checked ? `${formatLogTimestamp()} ` : '';
@@ -1561,7 +1581,7 @@
     if (sendHistory.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'history-empty';
-      empty.textContent = 'No history';
+      empty.textContent = t('noHistory');
       historyMenu.appendChild(empty);
       return;
     }
@@ -1586,7 +1606,7 @@
       const deleteBtn = document.createElement('button');
       deleteBtn.className = 'history-delete';
       deleteBtn.textContent = '\u00d7';
-      deleteBtn.title = 'Delete this entry';
+      deleteBtn.title = t('historyDeleteTip');
       deleteBtn.addEventListener('click', (event) => {
         event.stopPropagation();
         sendHistory.splice(index, 1);
@@ -1796,7 +1816,7 @@
     if (!freezeBtn) {
       return;
     }
-    freezeBtn.textContent = frozenLog ? 'Resume' : 'Freeze';
+    freezeBtn.textContent = frozenLog ? t('resume') : t('freeze');
     freezeBtn.classList.toggle('btn-primary', frozenLog);
     freezeBtn.classList.toggle('btn-secondary', !frozenLog);
   }
@@ -1855,7 +1875,7 @@
         if (ports.length === 0) {
           const option = document.createElement('option');
           option.value = '';
-          option.textContent = '-- No ports found --';
+          option.textContent = t('noPorts');
           portSelect.appendChild(option);
           portSelect.value = '';
           break;
@@ -1977,6 +1997,28 @@
           && displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')
           && !(triggerList && triggerList.contains(document.activeElement))
         ) {
+          renderTriggerList();
+        }
+        break;
+      }
+
+      case 'language': {
+        // 语言设置变更：静态文案重刷 + 动态区域重建（高级面板/触发行/历史/快捷指令等）
+        if (message.language !== 'zh-cn' && message.language !== 'en') { break; }
+        if (panelLanguage === message.language) { break; }
+        panelLanguage = message.language;
+        document.documentElement.lang = message.language;
+        applyStaticI18n();
+        updateFreezeButton();
+        updateConnectionButtons();
+        updateSendPlaceholder();
+        updateHistorySelect();
+        renderQuickCommands();
+        renderMonitors();
+        // 状态栏文字由 statusText 驱动；校验位缩写（None/Even/Odd/Mark/Space）保持英文原样
+        const activeMetaInfo = monitors.find((m) => m.id === activeMonitorId);
+        if (activeMetaInfo) { applyStatusText(bucketFor(activeMonitorId).statusText); }
+        if (displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')) {
           renderTriggerList();
         }
         break;
@@ -2319,7 +2361,7 @@
         close.type = 'button';
         close.className = 'monitor-tab-close';
         close.textContent = '\u00d7';
-        close.title = 'Delete this monitor';
+        close.title = t('tabDeleteTip');
         close.addEventListener('click', (event) => {
           event.stopPropagation();
           if (!confirmDeleteMonitor) {
@@ -2349,7 +2391,7 @@
         monitorNameTitle.classList.remove('is-renaming');
         if (meta) {
           monitorNameTitle.textContent = `${meta.index}=${meta.name}`;
-          monitorNameTitle.title = `${meta.index}=${meta.name} (double-click to rename)`;
+          monitorNameTitle.title = t('renameTip').replace('{0}', `${meta.index}=${meta.name}`);
         }
       }
     }
@@ -2378,8 +2420,8 @@
 
       const label = document.createElement('div');
       label.className = 'delete-confirm-label';
-      label.textContent = `Delete ${meta.index}=${meta.name}?`;
-      label.title = 'The monitor and its saved serial config will be removed.';
+      label.textContent = t('deleteConfirmQuestion').replace('{0}', `${meta.index}=${meta.name}`);
+      label.title = t('deleteConfirmDetail');
       pop.appendChild(label);
 
       const actions = document.createElement('div');
@@ -2387,12 +2429,12 @@
       const cancelBtn = document.createElement('button');
       cancelBtn.type = 'button';
       cancelBtn.className = 'btn-secondary btn-compact';
-      cancelBtn.textContent = 'Cancel';
+      cancelBtn.textContent = t('cancelAction');
       cancelBtn.addEventListener('click', () => { hideDeleteConfirm(); });
       const deleteBtn = document.createElement('button');
       deleteBtn.type = 'button';
       deleteBtn.className = 'btn-danger btn-compact';
-      deleteBtn.textContent = 'Delete';
+      deleteBtn.textContent = t('deleteAction');
       deleteBtn.addEventListener('click', () => {
         hideDeleteConfirm();
         vscode.postMessage({ type: 'deleteMonitor', monitorId: meta.id });
