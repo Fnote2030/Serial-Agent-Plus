@@ -74,4 +74,36 @@ describe('createRxLineSimulator (msh redraw)', () => {
     expect(sim.feed('msh > ls\r\n')).toEqual(['msh > ls']);
     expect(sim.line.text).toBe('');
   });
+
+  it('commits the line on a lone \\r (0D-only device output)', () => {
+    const sim = createRxLineSimulator();
+    expect(sim.feed('temp=25.3\r')).toEqual(['temp=25.3']);
+    expect(sim.line.text).toBe('');
+    expect(sim.feed('temp=26.1\r')).toEqual(['temp=26.1']);
+    expect(sim.line.text).toBe('');
+  });
+
+  it('deduplicates CRLF: the \\n after a committed \\r adds no blank line', () => {
+    const sim = createRxLineSimulator();
+    expect(sim.feed('a\r\nb\n')).toEqual(['a', 'b']);
+    expect(sim.feed('\r\n')).toEqual([]);
+    // \r 之后有新内容时 \n 仍正常提交
+    expect(sim.feed('x\ry\n')).toEqual(['x', 'y']);
+  });
+
+  it('keeps msh redraw intact: the CR after ESC[2K commits nothing', () => {
+    const sim = createRxLineSimulator();
+    sim.feed('msh > help');
+    // 行已被 ESC[2K 擦空，\r 只是光标归零，不得提交
+    expect(sim.feed('\u001b[2K\rmsh > ls')).toEqual([]);
+    expect(sim.line.text).toBe('msh > ls');
+    expect(sim.line.cursor).toBe(8);
+  });
+
+  it('treats a bare \\r on an empty row as a cursor reset (no commit)', () => {
+    const sim = createRxLineSimulator();
+    expect(sim.feed('\r')).toEqual([]);
+    expect(sim.line.text).toBe('');
+    expect(sim.line.cursor).toBe(0);
+  });
 });

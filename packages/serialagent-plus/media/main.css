@@ -717,6 +717,168 @@ body {
   cursor: pointer;
 }
 
+/* ---- 选项行右端的高级入口 + 高级面板（Encoding / Trigger Send）---- */
+.btn-advanced-display {
+  margin-left: auto;
+  padding: 2px 8px;
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.3));
+  border-radius: 999px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.btn-advanced-display:hover {
+  color: var(--vscode-foreground);
+  border-color: var(--vscode-focusBorder);
+}
+
+.btn-advanced-display .advanced-chevron {
+  font-size: 12px;
+}
+
+.display-advanced-panel {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 4px;
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+  background: var(--vscode-editorWidget-background, rgba(30, 30, 30, 0.06));
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.display-advanced-panel.hidden {
+  display: none;
+}
+
+.advanced-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+}
+
+.advanced-section-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 10px;
+  font-weight: 400;
+  opacity: 0.8;
+}
+
+.advanced-title-btn {
+  flex: none;
+  font-weight: 400;
+}
+
+.trigger-row-delete {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.3;
+}
+
+.trigger-row-delete:hover {
+  opacity: 1;
+  background: var(--vscode-inputValidation-errorBorder, #f14c4c);
+  color: #fff;
+}
+
+.trigger-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.trigger-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  opacity: 0.55;
+}
+
+.trigger-row-enabled {
+  opacity: 1;
+}
+
+.trigger-flag {
+  flex: none;
+  gap: 3px;
+}
+
+.trigger-input {
+  flex: 1 1 120px;
+  min-width: 0;
+  padding: 2px 6px;
+  font-size: 11px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.3));
+  border-radius: 4px;
+  outline: none;
+}
+
+.trigger-input:focus {
+  border-color: var(--vscode-focusBorder);
+}
+
+.trigger-arrow {
+  flex: none;
+  opacity: 0.7;
+}
+
+.trigger-unit {
+  flex: none;
+  opacity: 0.8;
+}
+
+/* ---- 删除监视器确认弹层（× 按钮下方的小浮层）---- */
+.delete-confirm-pop {
+  position: fixed;
+  z-index: 1000;
+  min-width: 190px;
+  padding: 8px 10px;
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+  border-radius: 8px;
+  background: var(--vscode-editorWidget-background, #252526);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  font-size: 11px;
+  color: var(--vscode-foreground);
+}
+
+.delete-confirm-label {
+  margin-bottom: 8px;
+}
+
+.delete-confirm-actions {
+  display: flex;
+  gap: 6px;
+}
+
 .content-wrapper {
   flex: 1;
   display: flex;

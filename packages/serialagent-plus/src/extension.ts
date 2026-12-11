@@ -210,10 +210,16 @@ export function activate(context: vscode.ExtensionContext) {
       ) {
         provider.handlePortRefreshConfigChange();
       }
-      if (event.affectsConfiguration('serialagent-plus.logBufferKB')) {
+      if (
+        event.affectsConfiguration('serialagent-plus.logBufferKB')
+        || event.affectsConfiguration('serialagent-plus.logRenderLines')
+      ) {
         provider.handleLogBufferConfigChange();
       }
-      if (event.affectsConfiguration('serialagent-plus.collapseConfigOnConnect')) {
+      if (
+        event.affectsConfiguration('serialagent-plus.collapseConfigOnConnect')
+        || event.affectsConfiguration('serialagent-plus.confirmDeleteMonitor')
+      ) {
         provider.handleUiOptionsChange();
       }
     }),

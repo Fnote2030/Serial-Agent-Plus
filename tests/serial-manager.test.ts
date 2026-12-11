@@ -1,5 +1,18 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
-import { SerialManager } from '../packages/serialagent-plus/src/serial-manager';
+import { SerialManager, comparePortPaths } from '../packages/serialagent-plus/src/serial-manager';
+
+describe('comparePortPaths (natural numeric sort)', () => {
+  it('orders COM ports numerically, not lexicographically', () => {
+    const paths = ['COM10', 'COM2', 'COM1', 'COM25', 'com3'];
+    expect([...paths].sort(comparePortPaths)).toEqual(['COM1', 'COM2', 'com3', 'COM10', 'COM25']);
+  });
+
+  it('also sorts Unix-style device paths numerically', () => {
+    expect([...['/dev/ttyUSB10', '/dev/ttyUSB2', '/dev/ttyACM0', '/dev/ttyUSB3']].sort(comparePortPaths))
+      .toEqual(['/dev/ttyACM0', '/dev/ttyUSB2', '/dev/ttyUSB3', '/dev/ttyUSB10']);
+  });
+});
+
 
 describe('SerialManager RX timestamp routing', () => {
   let manager: SerialManager;

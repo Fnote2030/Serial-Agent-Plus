@@ -1,8 +1,15 @@
 import * as vscode from 'vscode';
 import { SerialManager } from './serial-manager';
-import { MonitorRegistry, MonitorMeta, MonitorStorage } from './monitor-registry';
+import { MonitorRegistry, MonitorMeta, MonitorStorage, TriggerRule } from './monitor-registry';
 import { TerminalSession } from './terminal-session';
-import { SerialConfig } from './types';
+import { SerialConfig, SerialEncoding } from './types';
+import { decodeSerialText, encodeSerialText } from './text-codec';
+
+// 与 webview 共用的 HEX 回显格式化（纯函数 UMD 模块）
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { normalizeHexInput } = require('../media/hex-format.js') as {
+  normalizeHexInput: (text: string) => string;
+};
 
 /** 每监视器运行时：元数据 + 串口管理器 + 终端会话 + 未连接时的待发终端字节 */
 export interface MonitorRuntime {
@@ -10,6 +17,12 @@ export interface MonitorRuntime {
   manager: SerialManager;
   session: TerminalSession;
   pendingTerminalBytes: string | null;
+  /** HEX 显示模式：已下发但尚未被空闲换行提交的接收增量（不进终端实时行） */
+  hexLogPending: string;
+  /** 触发发送规则（与注册表 meta.triggers 同步的运行时副本） */
+  triggers: TriggerRule[];
+  /** 每条规则待发的延时回复定时器（按规则下标索引，新触发重置旧定时） */
+  triggerTimers: Map<number, ReturnType<typeof setTimeout>>;
   /** 最近一次设置的周期（定时器停止后仍保留，供新视口同步显示） */
   periodicIntervalMs: number;
   /** 周期发送状态：定时器在宿主侧运行，视口只发指令/收状态，天然不会双发 */
@@ -70,6 +83,7 @@ export class MonitorHost implements vscode.Disposable {
   dispose(): void {
     for (const rt of this._runtimes.values()) {
       this._stopPeriodic(rt);
+      this._clearTriggerTimers(rt);
       rt.session.dispose();
       void rt.manager.disconnect();
     }
@@ -180,7 +194,12 @@ export class MonitorHost implements vscode.Disposable {
     const manager = new SerialManager();
     const session = new TerminalSession({
       onTx: (bytes) => { this._onTx(meta.id, bytes); },
-      onLines: (lines) => { this._onEvent({ type: 'logLines', monitorId: meta.id, lines, kind: 'text' }); },
+      onLines: (lines) => {
+        this._onEvent({ type: 'logLines', monitorId: meta.id, lines, kind: 'text' });
+        // 接收行触发匹配（文本显示模式：行即解码文本）
+        const rt = this._runtimes.get(meta.id);
+        if (rt) { this._matchTriggers(rt, meta.id, lines, false); }
+      },
       onStateChange: () => {
         this._onEvent({ type: 'terminalState', monitorId: meta.id, state: session.snapshot() });
       },
@@ -196,6 +215,8 @@ export class MonitorHost implements vscode.Disposable {
           } else {
             rt.session.resetEditing();
             rt.pendingTerminalBytes = null;
+            rt.hexLogPending = ''; // 与 manager 断开时丢弃未提交 HEX 行为一致
+            this._clearTriggerTimers(rt); // 断开后挂起的延时回复不再发出
             // 断开时停止该监视器的周期发送，并广播状态（视口同步取消勾选）
             if (rt.periodic) {
               this._stopPeriodic(rt);
@@ -214,6 +235,9 @@ export class MonitorHost implements vscode.Disposable {
       manager,
       session,
       pendingTerminalBytes: null,
+      hexLogPending: '',
+      triggers: meta.triggers.map((rule) => ({ ...rule })),
+      triggerTimers: new Map(),
       periodicIntervalMs: 1000,
       periodic: null,
     });
@@ -300,6 +324,77 @@ export class MonitorHost implements vscode.Disposable {
     rt.periodic = null;
   }
 
+  /** 更新触发发送规则：写注册表（持久化）+ 同步运行时副本，挂起的延时回复作废 */
+  setTriggers(id: string, rules: TriggerRule[]): TriggerRule[] {
+    const rt = this._runtimes.get(id);
+    const saved = this._registry.updateTriggers(id, rules);
+    if (rt) {
+      this._clearTriggerTimers(rt);
+      rt.triggers = saved.map((rule) => ({ ...rule }));
+    }
+    return saved;
+  }
+
+  private _clearTriggerTimers(rt: MonitorRuntime): void {
+    for (const timer of rt.triggerTimers.values()) { clearTimeout(timer); }
+    rt.triggerTimers.clear();
+  }
+
+  /**
+   * 接收行触发匹配：每行对每条生效规则做"包含"比较；
+   * 命中后按该规则延时发送回复（新的命中重置同一规则的待发定时，避免积压轰炸）。
+   * @param hexDisplay 该监视器是否处于 HEX 显示模式（行内容为 hex 字节文本）
+   */
+  private _matchTriggers(rt: MonitorRuntime, monitorId: string, lines: string[], hexDisplay: boolean): void {
+    if (rt.triggers.length === 0 || !rt.manager.isConnected) { return; }
+    for (const line of lines) {
+      if (!line) { continue; }
+      for (let i = 0; i < rt.triggers.length; i++) {
+        const rule = rt.triggers[i];
+        if (!rule.enabled || !rule.trigger.trim() || !rule.reply) { continue; }
+        if (!this._triggerMatches(rule, line, hexDisplay, rt.manager.config.encoding)) { continue; }
+        const existing = rt.triggerTimers.get(i);
+        if (existing) { clearTimeout(existing); }
+        const timer = setTimeout(() => {
+          rt.triggerTimers.delete(i);
+          this._fireTrigger(monitorId, rule);
+        }, rule.delayMs);
+        rt.triggerTimers.set(i, timer);
+      }
+    }
+  }
+
+  /** 触发内容与接收行的"包含"匹配（HEX 规则按字节序列，字符规则按解码文本） */
+  private _triggerMatches(
+    rule: TriggerRule,
+    line: string,
+    hexDisplay: boolean,
+    encoding: SerialEncoding,
+  ): boolean {
+    if (rule.hex) {
+      const hexStr = rule.trigger.replace(/\s+/g, '');
+      if (!hexStr.length || !/^[0-9a-fA-F]+$/.test(hexStr) || hexStr.length % 2 !== 0) { return false; }
+      const needle = Buffer.from(hexStr, 'hex');
+      const hay = hexDisplay
+        ? Buffer.from(line.replace(/\s+/g, ''), 'hex')
+        : encodeSerialText(line, encoding);
+      return hay.length > 0 && hay.includes(needle);
+    }
+    const hayText = hexDisplay
+      ? decodeSerialText(Buffer.from(line.replace(/\s+/g, ''), 'hex'), encoding)
+      : line;
+    return hayText.includes(rule.trigger);
+  }
+
+  /** 发送触发回复并回显（TX>> / TX HEX>>，所有视口可见，MCP 日志缓冲同步记录） */
+  private _fireTrigger(monitorId: string, rule: TriggerRule): void {
+    const rt = this._runtimes.get(monitorId);
+    if (!rt || !rt.manager.isConnected) { return; }
+    void rt.manager.send(rule.reply, rule.hex, rt.manager.config.lineEnding);
+    const body = rule.hex ? `TX HEX>> ${normalizeHexInput(rule.reply)}` : `TX>> ${rule.reply}`;
+    this._onEvent({ type: 'logLines', monitorId, lines: [body], kind: 'echo' });
+  }
+
   private _emitPeriodicState(id: string, enabled: boolean, intervalMs: number): void {
     this._onEvent({ type: 'periodicState', monitorId: id, enabled, intervalMs });
   }
@@ -337,12 +432,49 @@ export class MonitorHost implements vscode.Disposable {
       this._onEvent({ type: 'logLines', monitorId: id, lines: [cleaned], kind: 'echo' });
       return;
     }
+    if (rt.manager.config.hexMode) {
+      this._feedHexLog(rt, id, text);
+      return;
+    }
     if (/\u001b\[2J/.test(text)) {
       rt.session.clearLive();
       this._onEvent({ type: 'clearScreen', monitorId: id });
       return;
     }
     rt.session.feed(stripOsc(text));
+  }
+
+  /**
+   * HEX 显示模式接收路由：数据直接进日志区，不经过终端实时行——
+   * 避免"接收数据先填进终端输入行、空闲换行时再被清走"的观感。
+   * manager 的增量（partial flush，不带换行）在此累积；空闲换行提交时
+   * 只发一个 '\n'，据此冲刷成一条完整日志行（与 MCP 日志缓冲同一行边界）。
+   */
+  private _feedHexLog(rt: MonitorRuntime, id: string, text: string): void {
+    if (text === '\n') {
+      const line = rt.hexLogPending;
+      rt.hexLogPending = '';
+      if (line) {
+        this._onEvent({ type: 'logLines', monitorId: id, lines: [line], kind: 'text' });
+        // 接收行触发匹配（HEX 显示模式：行内容为 hex 字节文本）
+        this._matchTriggers(rt, id, [line], true);
+      }
+      return;
+    }
+    if (text.endsWith('\n')) {
+      // 完整消息行（警告 / 重连提示等）：先冲刷未提交的 HEX 行，再提交该行。
+      // 个别消息自带结尾 \n（如重连提示），可能产生多条行/空行，按行拆分提交
+      const pending = rt.hexLogPending;
+      rt.hexLogPending = '';
+      const lines: string[] = [];
+      if (pending) { lines.push(pending); }
+      for (const segment of text.replace(/\n+$/, '').split('\n')) {
+        lines.push(stripOsc(segment));
+      }
+      this._onEvent({ type: 'logLines', monitorId: id, lines, kind: 'text' });
+      return;
+    }
+    rt.hexLogPending += text;
   }
 
   private _emitMetas(): void {

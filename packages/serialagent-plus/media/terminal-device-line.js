@@ -38,6 +38,8 @@
   function createRxLineSimulator() {
     const line = { text: '', cursor: 0 };
     let escape = '';
+    // 上一个已处理字符是否为 \r：CRLF 去重（\r 已提交过的行，紧跟的 \n 不再补空行）
+    let lastWasCr = false;
 
     function applyCsi(seq) {
       const final = seq.charAt(seq.length - 1);
@@ -82,22 +84,34 @@
         }
         if (ch === '\x1b') { escape = '\x1b'; continue; }
         if (ch === '\b') {
+          lastWasCr = false;
           if (line.cursor > 0) { line.cursor -= 1; }
         } else if (ch === '\r') {
+          // 独立 CR（0D）结尾也提交一行：仅以 \r 换行的设备输出要正常换行。
+          // redraw 场景（msh 的 ESC[2K 之后紧跟 \r）行已被擦空，不会误提交空行
+          if (line.text) { committed.push(line.text); }
+          line.text = '';
           line.cursor = 0;
+          lastWasCr = true;
         } else if (ch === '\n') {
-          committed.push(line.text);
+          // CRLF 只换一次行：\r 已提交过且行内没有新内容时跳过（避免多出空行）
+          if (!(lastWasCr && !line.text)) { committed.push(line.text); }
           line.text = '';
           line.cursor = 0;
           escape = '';
+          lastWasCr = false;
         } else if (ch === '\x07' || ch < ' ') {
+          lastWasCr = false;
           // bell 等其他控制字符忽略
-        } else if (line.cursor < line.text.length) {
-          line.text = line.text.slice(0, line.cursor) + ch + line.text.slice(line.cursor + 1);
-          line.cursor += 1;
         } else {
-          line.text += ch;
-          line.cursor = line.text.length;
+          lastWasCr = false;
+          if (line.cursor < line.text.length) {
+            line.text = line.text.slice(0, line.cursor) + ch + line.text.slice(line.cursor + 1);
+            line.cursor += 1;
+          } else {
+            line.text += ch;
+            line.cursor = line.text.length;
+          }
         }
       }
       return committed;
@@ -107,6 +121,7 @@
       line.text = '';
       line.cursor = 0;
       escape = '';
+      lastWasCr = false;
     }
 
     return { line, feed, reset };

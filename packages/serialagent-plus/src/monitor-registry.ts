@@ -1,6 +1,22 @@
 import * as crypto from 'crypto';
 import { DEFAULT_CONFIG, SerialConfig } from './types';
 
+/** 触发模式发送规则：接收行包含触发内容 → 延时发送回复 */
+export interface TriggerRule {
+  /** 稳定标识（面板固定 10 行，按行号 t1..t10） */
+  id: string;
+  /** 是否生效 */
+  enabled: boolean;
+  /** true = 触发与回复都按 HEX 字节解释；false = 字符（文本） */
+  hex: boolean;
+  /** 触发内容：接收行包含该内容即触发（HEX 模式按字节序列包含比较） */
+  trigger: string;
+  /** 回复内容：触发后经延时发送（HEX 模式为 hex 字节串） */
+  reply: string;
+  /** 触发后延时回复时间（ms，0 = 立即） */
+  delayMs: number;
+}
+
 /** 单个 Serial Monitor 的元数据（不含运行时状态，可整体持久化） */
 export interface MonitorMeta {
   /** 内部稳定 id（uuid），消息路由用，永不变 */
@@ -13,6 +29,8 @@ export interface MonitorMeta {
   config: SerialConfig;
   /** 该监视器独立的发送历史 */
   sendHistory: string[];
+  /** 该监视器独立的触发发送规则（固定 ≤ 10 行） */
+  triggers: TriggerRule[];
 }
 
 /** Registry 持久化适配器（globalState 或测试用内存实现） */
@@ -27,12 +45,30 @@ export interface RegistryEvents {
 }
 
 export const MAX_MONITORS = 10;
+export const MAX_TRIGGER_RULES = 20;
 const MONITORS_KEY = 'monitors';
 const LEGACY_CONFIG_KEY = 'serialConfig';
 const LEGACY_SEND_HISTORY_KEY = 'sendHistory';
 
 function defaultName(index: number): string {
   return `Serial Monitor${index}`;
+}
+
+/** 规整触发规则：裁剪条数/字段长度、钳制延时、布尔强转（脏数据不落盘；不补默认行） */
+export function normalizeTriggerRules(input: unknown): TriggerRule[] {
+  if (!Array.isArray(input)) { return []; }
+  return input.slice(0, MAX_TRIGGER_RULES).map((raw, i) => {
+    const row = (raw ?? {}) as Partial<TriggerRule>;
+    const delayMs = Math.floor(Number(row.delayMs));
+    return {
+      id: typeof row.id === 'string' && row.id ? row.id : `t${i + 1}`,
+      enabled: row.enabled === true,
+      hex: row.hex === true,
+      trigger: typeof row.trigger === 'string' ? row.trigger.slice(0, 256) : '',
+      reply: typeof row.reply === 'string' ? row.reply.slice(0, 4096) : '',
+      delayMs: Number.isFinite(delayMs) && delayMs > 0 ? Math.min(600000, delayMs) : 0,
+    };
+  });
 }
 
 /**
@@ -99,6 +135,7 @@ export class MonitorRegistry {
       name: finalName,
       config: { ...DEFAULT_CONFIG },
       sendHistory: [],
+      triggers: [],
     };
     this._metas.push(meta);
     this._save();
@@ -160,6 +197,17 @@ export class MonitorRegistry {
     this._save();
   }
 
+  /** 更新某监视器触发发送规则并持久化（最多 10 行，字段已规整） */
+  updateTriggers(id: string, rules: TriggerRule[]): TriggerRule[] {
+    const meta = this.get(id);
+    if (!meta) {
+      return [];
+    }
+    meta.triggers = normalizeTriggerRules(rules);
+    this._save();
+    return meta.triggers.map((rule) => ({ ...rule }));
+  }
+
   /** 标题展示格式：1=Serial Monitor1 */
   static displayLabel(meta: MonitorMeta): string {
     return `${meta.index}=${meta.name}`;
@@ -202,6 +250,7 @@ export class MonitorRegistry {
           ...m,
           config: { ...DEFAULT_CONFIG, ...(m.config ?? {}) },
           sendHistory: Array.isArray(m.sendHistory) ? m.sendHistory : [],
+          triggers: normalizeTriggerRules(m.triggers),
         }));
       return;
     }
@@ -214,6 +263,7 @@ export class MonitorRegistry {
       name: defaultName(1),
       config: { ...DEFAULT_CONFIG, ...(legacy ?? {}) },
       sendHistory: Array.isArray(legacyHistory) ? legacyHistory.slice(-50) : [],
+      triggers: [],
     }];
     void this._storage.update(MONITORS_KEY, this._metas);
   }

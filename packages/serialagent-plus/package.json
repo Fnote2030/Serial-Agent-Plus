@@ -181,6 +181,14 @@
           "scope": "machine",
           "markdownDescription": "Log buffer cap in KB (total UTF-8 bytes, oldest lines dropped first). Shared by the log view and the extension log buffer used by Save Log / MCP `read_serial_log`."
         },
+        "serialagent-plus.logRenderLines": {
+          "type": "number",
+          "default": 1000,
+          "minimum": 0,
+          "maximum": 100000,
+          "scope": "window",
+          "markdownDescription": "Maximum number of log lines kept as DOM nodes in the log area (protects the UI from rebuilding thousands of lines at once). `0` renders every line still kept in the log buffer — identical to the Copy/Save data, but may slow the panel down with very large logs. Default 1000."
+        },
         "serialagent-plus.monitorOpenTarget": {
           "type": "string",
           "default": "active",
@@ -193,6 +201,12 @@
           "default": false,
           "scope": "window",
           "markdownDescription": "Collapse the serial Config drawer automatically when a monitor changes from disconnected to connected. Off by default so opening a port never changes your layout."
+        },
+        "serialagent-plus.confirmDeleteMonitor": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "markdownDescription": "Show a modal confirmation dialog before deleting a serial monitor from the panel (the monitor's saved serial config is removed with it). Off by default."
         },
         "serialagent-plus.autoConnectOnStartup": {
           "type": "boolean",

@@ -433,12 +433,20 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     return Math.max(1, Math.min(10240, Math.floor(kb) || 1024));
   }
 
+  /** 读取日志区 DOM 渲染行数上限（0 = 与日志缓冲一致，不设渲染上限） */
+  private _readLogRenderLines(): number {
+    const lines = vscode.workspace.getConfiguration('serialagent-plus').get<number>('logRenderLines', 1000);
+    const floor = Math.floor(lines);
+    if (!Number.isFinite(floor) || floor < 0) { return 1000; }
+    return Math.min(100000, floor);
+  }
+
   /** UI 行为开关（默认关闭，保持用户当前布局不被自动改变） */
-  private _readUiOptions(): { collapseConfigOnConnect: boolean } {
+  private _readUiOptions(): { collapseConfigOnConnect: boolean; confirmDeleteMonitor: boolean } {
+    const config = vscode.workspace.getConfiguration('serialagent-plus');
     return {
-      collapseConfigOnConnect: vscode.workspace
-        .getConfiguration('serialagent-plus')
-        .get<boolean>('collapseConfigOnConnect', false),
+      collapseConfigOnConnect: config.get<boolean>('collapseConfigOnConnect', false),
+      confirmDeleteMonitor: config.get<boolean>('confirmDeleteMonitor', false),
     };
   }
 
@@ -463,7 +471,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     for (const ring of this._logRings.values()) {
       this._trimLogRing(ring);
     }
-    this.postMessage({ type: 'updateLogBuffer', logBufferKB: kb });
+    this.postMessage({ type: 'updateLogBuffer', logBufferKB: kb, logRenderLines: this._readLogRenderLines() });
   }
 
   /** 与 webview 的 formatLogTimestamp 输出一致（含尾随空格），回放时原样追加 */
@@ -513,6 +521,8 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       rt.session.resetEditing();
       // 无换行的 RX（如文本模式下收到的 HEX 数据）停留在实时行，必须一起清掉
       rt.session.clearLive();
+      // HEX 显示模式下未提交的接收增量同样属于日志显示内容
+      rt.hexLogPending = '';
     }
     this._clearLogRing(monitorId);
     this.postMessage({ type: 'clearLog', monitorId });
@@ -686,6 +696,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         ...info,
         config: rt.manager.config,
         sendHistory: rt.meta.sendHistory,
+        triggers: rt.meta.triggers,
         ui: this._uiStates.get(info.id) ?? null,
       };
     });
@@ -755,6 +766,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         }
 
         case 'deleteMonitor': {
+          // 确认（confirmDeleteMonitor 开启时）已在 webview 侧弹出完成，这里直接删除
           if (!this._host.registry.canDelete()) {
             // 最后一个监视器不可删除：警告通知（而不是塞进串口状态栏）
             vscode.window.showWarningMessage('[Serial Agent Plus] At least one monitor must remain');
@@ -930,6 +942,14 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           this._saveQuickCommands(data.commands ?? []);
           // 广播：另一视口的快捷指令列表同步更新
           this.postMessage({ type: 'quickCommandsSync', commands: data.commands ?? [] });
+          break;
+        }
+
+        case 'saveTriggers': {
+          // 触发发送规则：注册表持久化（host 侧规整字段）后广播到所有视口
+          if (!monitorId || !Array.isArray(data.triggers)) { break; }
+          const saved = this._host.setTriggers(monitorId, data.triggers);
+          this.postMessage({ type: 'triggerSync', monitorId, triggers: saved });
           break;
         }
 
@@ -1119,6 +1139,11 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         <input type="checkbox" id="opt-hex" />
         <span>HEX Recv</span>
       </label>
+      <label class="option-item send-ending-option" title="HEX display: wrap into a new line when the inter-byte gap exceeds this many ms (text display always waits for CR/LF)">
+        <span>Wrap</span>
+        <input id="rx-idle-wrap-input" class="periodic-interval-input" type="number" min="1" step="1" value="20" />
+        <span>ms</span>
+      </label>
       <label class="option-item" title="Echo sent data in log area">
         <input type="checkbox" id="opt-echo" checked />
         <span>Echo</span>
@@ -1127,18 +1152,33 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         <input type="checkbox" id="opt-auto-scroll" checked />
         <span>Auto Scroll</span>
       </label>
-      <label class="option-item send-ending-option" title="HEX display: wrap into a new line when the inter-byte gap exceeds this many ms (text display always waits for CR/LF)">
-        <span>Wrap</span>
-        <input id="rx-idle-wrap-input" class="periodic-interval-input" type="number" min="1" step="1" value="20" />
-        <span>ms</span>
-      </label>
-      <label class="option-item send-ending-option" title="Text encoding for RX log decode and TX encode">
-        <span>Encoding</span>
-        <select id="encoding-select">
-          <option value="utf8" selected>UTF-8</option>
-          <option value="gbk">GBK</option>
-        </select>
-      </label>
+      <button id="btn-advanced-display" class="option-item btn-advanced-display" type="button" title="Advanced display settings: Encoding, Trigger Send" aria-expanded="false">
+        <span class="codicon codicon-chevron-down advanced-chevron" aria-hidden="true"></span>
+        <span>Advanced</span>
+      </button>
+    </div>
+
+    <div id="display-advanced-panel" class="display-advanced-panel hidden">
+      <div class="advanced-section">
+        <div class="advanced-section-title">Encoding</div>
+        <label class="option-item send-ending-option" title="Text encoding for RX log decode and TX encode">
+          <span>Encoding</span>
+          <select id="encoding-select">
+            <option value="utf8" selected>UTF-8</option>
+            <option value="gbk">GBK</option>
+          </select>
+        </label>
+      </div>
+      <div class="advanced-section">
+        <div class="advanced-section-title">
+          <span>Trigger Send</span>
+          <span class="advanced-section-hint">Received line contains the trigger content &rarr; delayed reply. HEX interprets both trigger and reply as hex bytes.</span>
+          <span class="spacer"></span>
+          <button id="btn-trigger-add" class="btn-secondary btn-compact advanced-title-btn" type="button" title="Add a trigger row (max 20)">+ Add</button>
+          <button id="btn-trigger-clear" class="btn-secondary btn-compact advanced-title-btn" type="button" title="Delete all trigger rows">Clear</button>
+        </div>
+        <div id="trigger-list" class="trigger-list"></div>
+      </div>
     </div>
 
   <div class="content-wrapper">

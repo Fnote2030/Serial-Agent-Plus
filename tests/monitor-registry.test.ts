@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MonitorRegistry, MonitorStorage } from '../packages/serialagent-plus/src/monitor-registry';
+import { MonitorRegistry, MonitorStorage, normalizeTriggerRules } from '../packages/serialagent-plus/src/monitor-registry';
 import { DEFAULT_CONFIG } from '../packages/serialagent-plus/src/types';
 
 function memoryStorage(initial: Record<string, unknown> = {}): MonitorStorage & { data: Map<string, unknown> } {
@@ -10,6 +10,26 @@ function memoryStorage(initial: Record<string, unknown> = {}): MonitorStorage & 
     update: (key: string, value: unknown) => { data.set(key, value); },
   };
 }
+
+describe('normalizeTriggerRules', () => {
+  it('caps rows at 20, clamps delay, and coerces dirty fields', () => {
+    const input = Array.from({ length: 25 }, (_, i) => ({
+      id: `t${i + 1}`, enabled: i < 3, hex: 'yes', trigger: `t${i}`, reply: 'OK', delayMs: 999999,
+    }));
+    const rules = normalizeTriggerRules(input);
+    expect(rules).toHaveLength(20);
+    expect(rules[0]).toEqual({ id: 't1', enabled: true, hex: false, trigger: 't0', reply: 'OK', delayMs: 600000 });
+    expect(rules[20]).toBeUndefined();
+    expect(rules.every((rule) => rule.enabled === false || rule.enabled === true)).toBe(true);
+  });
+
+  it('keeps only the provided rows (sparse storage); the webview pads display rows', () => {
+    expect(normalizeTriggerRules(null)).toEqual([]);
+    const rules = normalizeTriggerRules([{ enabled: true, trigger: 'x', reply: 'y' }]);
+    expect(rules).toHaveLength(1);
+    expect(rules[0]).toMatchObject({ id: 't1', enabled: true, trigger: 'x', reply: 'y', delayMs: 0 });
+  });
+});
 
 describe('MonitorRegistry allocation', () => {
   it('starts with one migrated monitor (index 1, default name)', () => {

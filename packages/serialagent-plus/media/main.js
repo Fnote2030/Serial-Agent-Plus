@@ -21,6 +21,13 @@
   const utf8Encoder = new TextEncoder();
   const utf8ByteLength = (text) => utf8Encoder.encode(text).length;
 
+  // 日志区 DOM 渲染行数上限（serialagent-plus.logRenderLines，扩展侧推送）。
+  // 0 = 与数据桶一致（渲染缓冲内全部行，大日志时可能卡顿）
+  let logRenderLines = 1000;
+  function renderLineCap() {
+    return logRenderLines > 0 ? logRenderLines : Infinity;
+  }
+
   function logRenderBytesLimit() {
     return Math.max(1, Math.min(10240, logBufferKB)) * 1024;
   }
@@ -123,6 +130,11 @@
   const monitorExpandBtn = document.getElementById('btn-monitor-expand');
   const monitorNameTitle = document.getElementById('monitor-name-title');
 
+  // 高级显示配置（Encoding / Trigger Send）：日志区上方可展开收起
+  const advancedDisplayBtn = document.getElementById('btn-advanced-display');
+  const displayAdvancedPanel = document.getElementById('display-advanced-panel');
+  const triggerList = document.getElementById('trigger-list');
+
   let quickCommands = /** @type {QuickCommand[]} */ ([]);
   let editingQuickCommandId = '';
   let frozenLog = false;
@@ -136,6 +148,8 @@
   let lastPasteEventAt = 0;
   /** 连接成功时是否自动收起 Config 抽屉（后台设置，默认关闭） */
   let collapseConfigOnConnect = false;
+  // 删除监视器确认（serialagent-plus.confirmDeleteMonitor，扩展侧经 uiOptions 推送）
+  let confirmDeleteMonitor = false;
 
   // ---- 多监视器状态：列表 + 按监视器分桶 ----
   /** @type {{ id: string; index: number; name: string; connected: boolean; port: string; baudRate: number; parity: string }[]} */
@@ -144,16 +158,43 @@
   let pendingPort = ''; // updatePorts 到达前保留的目标端口（如恢复的配置）
 
   /**
+   * @typedef {{ id: string; enabled: boolean; hex: boolean; trigger: string; reply: string; delayMs: number }} TriggerRule
    * @typedef {{ logEntries: LogEntry[]; logEntriesBytes: number; sendHistory: string[];
    *             sendDraft: string; connected: boolean; pendingSendAfterConnect: boolean;
    *             rxCount: number; txCount: number; statusText: string; statusConnected: boolean;
    *             statusPort: string; statusBaud: number; statusParity: string;
    *             periodic: { enabled: boolean; intervalMs: number };
    *             snapshotRequested: boolean;
+   *             triggers: TriggerRule[];
    *             terminal: { liveLine: string; buffer: string; caret: number; deviceLine: string | null } }} MonitorBucket
    */
   /** @type {Object<string, MonitorBucket>} */
   const buckets = /** @type {Record<string, MonitorBucket>} */ ({});
+
+  const TRIGGER_ROW_MAX = 20;
+  const TRIGGER_ROW_MIN = 3; // 展示默认行数（不足时补空行；保存后仍为实际行数）
+
+  /** 空白触发行 */
+  function emptyTriggerRow(id) {
+    return { id, enabled: false, hex: false, trigger: '', reply: '', delayMs: 0 };
+  }
+
+  /** 规整宿主同步来的触发规则（行数/字段钳制，最多 20 行；不补默认行） */
+  function normalizeTriggers(input) {
+    const rows = Array.isArray(input) ? input.slice(0, TRIGGER_ROW_MAX) : [];
+    return rows.map((row, i) => {
+      if (!row || typeof row !== 'object') { return emptyTriggerRow(`t${i + 1}`); }
+      const delayMs = Math.floor(Number(row.delayMs));
+      return {
+        id: typeof row.id === 'string' && row.id ? row.id : `t${i + 1}`,
+        enabled: row.enabled === true,
+        hex: row.hex === true,
+        trigger: typeof row.trigger === 'string' ? row.trigger : '',
+        reply: typeof row.reply === 'string' ? row.reply : '',
+        delayMs: Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0,
+      };
+    });
+  }
 
   function defaultBucket() {
     return {
@@ -163,6 +204,7 @@
       sendDraft: '',
       config: null,
       ui: null,
+      triggers: [],
       connected: false,
       pendingSendAfterConnect: false,
       rxCount: 0,
@@ -203,6 +245,7 @@
 
   bindSerialActions();
   bindLogActions();
+  bindAdvancedActions();
   bindSendActions();
   bindQuickCommandActions();
   bindResizeActions();
@@ -234,6 +277,10 @@
     if (previousState.configDrawerOpen) {
       setConfigDrawerOpen(true);
     }
+    // 高级显示配置面板同理
+    if (previousState.advancedOpen) {
+      setAdvancedPanelOpen(true);
+    }
     updateSendPlaceholder();
   }
 
@@ -245,6 +292,7 @@
       logFilter: logSearchInput?.value || '',
       frozenLog,
       configDrawerOpen: !!configDrawer && !configDrawer.classList.contains('hidden'),
+      advancedOpen: !!displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden'),
     });
   }
 
@@ -607,6 +655,224 @@
     configDrawer.classList.toggle('hidden', !open);
     // aria-expanded 驱动 .config-toggle-icon 的 ▸/▾ 两态（纯 CSS）
     configToggleBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  /** 展开/收起高级显示配置面板（Encoding / Trigger Send），展开时按当前监视器重建触发行 */
+  function setAdvancedPanelOpen(open) {
+    if (!displayAdvancedPanel) { return; }
+    displayAdvancedPanel.classList.toggle('hidden', !open);
+    advancedDisplayBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const chevron = advancedDisplayBtn?.querySelector('.advanced-chevron');
+    if (chevron) {
+      chevron.classList.toggle('codicon-chevron-up', open);
+      chevron.classList.toggle('codicon-chevron-down', !open);
+    }
+    if (open) { renderTriggerList(); }
+  }
+
+  // ---- 触发模式发送（接收行包含触发内容 → 延时回复；10 行，每行独立生效/延时/HEX）----
+  let triggerSaveTimer = null;
+
+  function triggerRowPlaceholders(hex) {
+    return hex
+      ? { trigger: 'Trigger HEX (e.g. 41 42)', reply: 'Reply HEX (e.g. 4F 4B)' }
+      : { trigger: 'Trigger text (contains match)', reply: 'Reply text' };
+  }
+
+  function applyTriggerRowPlaceholders(rowEl) {
+    const hex = rowEl.querySelector('.trigger-hex')?.checked ?? false;
+    const placeholders = triggerRowPlaceholders(hex);
+    const matchInput = rowEl.querySelector('.trigger-match');
+    const replyInput = rowEl.querySelector('.trigger-reply');
+    if (matchInput) { matchInput.placeholder = placeholders.trigger; }
+    if (replyInput) { replyInput.placeholder = placeholders.reply; }
+  }
+
+  /** 按当前监视器的触发规则重建编辑界面；不足 TRIGGER_ROW_MIN 行时补空行（焦点在行内时由调用方避免重建） */
+  function renderTriggerList() {
+    if (!triggerList) { return; }
+    const saved = activeBucket().triggers;
+    const rows = saved.length >= TRIGGER_ROW_MIN
+      ? saved
+      : [...saved, ...Array.from({ length: TRIGGER_ROW_MIN - saved.length }, (_, i) => emptyTriggerRow(`t${saved.length + i + 1}`))];
+    triggerList.innerHTML = '';
+    rows.forEach((rule, index) => {
+      const rowEl = document.createElement('div');
+      rowEl.className = 'trigger-row' + (rule.enabled ? ' trigger-row-enabled' : '');
+      rowEl.dataset.triggerIndex = String(index);
+
+      const enabledLabel = document.createElement('label');
+      enabledLabel.className = 'option-item trigger-flag';
+      enabledLabel.title = 'Enable this trigger rule';
+      const enabledInput = document.createElement('input');
+      enabledInput.type = 'checkbox';
+      enabledInput.className = 'trigger-enabled';
+      enabledInput.checked = rule.enabled;
+      enabledInput.addEventListener('change', () => {
+        rowEl.classList.toggle('trigger-row-enabled', enabledInput.checked);
+        scheduleTriggerSave();
+      });
+      enabledLabel.appendChild(enabledInput);
+      rowEl.appendChild(enabledLabel);
+
+      const hexLabel = document.createElement('label');
+      hexLabel.className = 'option-item trigger-flag';
+      hexLabel.title = 'HEX mode: trigger and reply are interpreted as hex bytes (e.g. 41 42)';
+      const hexInput = document.createElement('input');
+      hexInput.type = 'checkbox';
+      hexInput.className = 'trigger-hex';
+      hexInput.checked = rule.hex;
+      hexInput.addEventListener('change', () => {
+        applyTriggerRowPlaceholders(rowEl);
+        scheduleTriggerSave();
+      });
+      const hexText = document.createElement('span');
+      hexText.textContent = 'HEX';
+      hexLabel.appendChild(hexInput);
+      hexLabel.appendChild(hexText);
+      rowEl.appendChild(hexLabel);
+
+      const matchInput = document.createElement('input');
+      matchInput.type = 'text';
+      matchInput.className = 'trigger-input trigger-match';
+      matchInput.value = rule.trigger;
+      matchInput.title = 'Trigger content: received lines containing it fire this rule';
+      matchInput.addEventListener('input', scheduleTriggerSave);
+      rowEl.appendChild(matchInput);
+
+      const arrow = document.createElement('span');
+      arrow.className = 'trigger-arrow';
+      arrow.textContent = '\u2192';
+      rowEl.appendChild(arrow);
+
+      const replyInput = document.createElement('input');
+      replyInput.type = 'text';
+      replyInput.className = 'trigger-input trigger-reply';
+      replyInput.value = rule.reply;
+      replyInput.title = 'Reply content sent after the delay';
+      replyInput.addEventListener('input', scheduleTriggerSave);
+      rowEl.appendChild(replyInput);
+
+      const delayInput = document.createElement('input');
+      delayInput.type = 'number';
+      delayInput.className = 'trigger-delay periodic-interval-input';
+      delayInput.min = '0';
+      delayInput.step = '1';
+      delayInput.value = String(rule.delayMs || 0);
+      delayInput.title = 'Delay before sending the reply (ms, 0 = immediate)';
+      delayInput.addEventListener('input', scheduleTriggerSave);
+      rowEl.appendChild(delayInput);
+
+      const ms = document.createElement('span');
+      ms.className = 'trigger-unit';
+      ms.textContent = 'ms';
+      rowEl.appendChild(ms);
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'trigger-row-delete';
+      deleteBtn.textContent = '\u00d7';
+      deleteBtn.title = 'Delete this row';
+      deleteBtn.addEventListener('click', () => { deleteTriggerRow(index); });
+      rowEl.appendChild(deleteBtn);
+
+      applyTriggerRowPlaceholders(rowEl);
+      triggerList.appendChild(rowEl);
+    });
+  }
+
+  /** 按当前 DOM 行收集触发规则（行数以 DOM 为准，含补足的空行） */
+  function collectTriggersFromDom() {
+    const rowEls = triggerList ? Array.from(triggerList.querySelectorAll('.trigger-row')) : [];
+    return rowEls.map((rowEl, index) => {
+      const delayMs = parseInt(rowEl.querySelector('.trigger-delay')?.value || '0', 10) || 0;
+      return {
+        id: `t${index + 1}`,
+        enabled: rowEl.querySelector('.trigger-enabled')?.checked ?? false,
+        hex: rowEl.querySelector('.trigger-hex')?.checked ?? false,
+        trigger: rowEl.querySelector('.trigger-match')?.value ?? '',
+        reply: rowEl.querySelector('.trigger-reply')?.value ?? '',
+        delayMs: Math.max(0, Math.min(600000, delayMs)),
+      };
+    });
+  }
+
+  /** 编辑防抖上送：收集 DOM 行 → 入桶 → saveTriggers（扩展持久化并广播） */
+  function scheduleTriggerSave() {
+    if (triggerSaveTimer) { clearTimeout(triggerSaveTimer); }
+    triggerSaveTimer = setTimeout(() => {
+      triggerSaveTimer = null;
+      const bucket = activeBucket();
+      bucket.triggers = collectTriggersFromDom();
+      vscode.postMessage({ type: 'saveTriggers', monitorId: activeMonitorId, triggers: bucket.triggers });
+    }, 300);
+  }
+
+  /** 切换监视器/面板重建前冲刷未落盘的触发编辑（防抖窗口内的输入不丢失） */
+  function flushTriggerEdits() {
+    if (triggerSaveTimer) {
+      clearTimeout(triggerSaveTimer);
+      triggerSaveTimer = null;
+    }
+    if (!triggerList || triggerList.children.length === 0) { return; }
+    const bucket = activeBucket();
+    const collected = collectTriggersFromDom();
+    if (JSON.stringify(collected) !== JSON.stringify(bucket.triggers)) {
+      bucket.triggers = collected;
+      vscode.postMessage({ type: 'saveTriggers', monitorId: activeMonitorId, triggers: collected });
+    }
+  }
+
+  /** 结构性操作（增删行）共用：冲刷防抖 → 修改 → 重建 → 立即上送 */
+  function mutateTriggerRows(mutate) {
+    if (!triggerList) { return; }
+    flushTriggerEdits();
+    const bucket = activeBucket();
+    // DOM 是当前工作集（可能多于已保存行数）：以 DOM 为准修改
+    const rows = triggerList.children.length > 0 ? collectTriggersFromDom() : bucket.triggers.slice();
+    const next = mutate(rows.slice());
+    if (JSON.stringify(next) === JSON.stringify(bucket.triggers) && triggerList.children.length === next.length) {
+      return;
+    }
+    bucket.triggers = next;
+    renderTriggerList();
+    vscode.postMessage({ type: 'saveTriggers', monitorId: activeMonitorId, triggers: next });
+  }
+
+  /** 新增一行（最多 20 行） */
+  function addTriggerRow() {
+    mutateTriggerRows((rows) => {
+      if (rows.length >= TRIGGER_ROW_MAX) { return rows; }
+      rows.push(emptyTriggerRow(`t${rows.length + 1}`));
+      return rows;
+    });
+  }
+
+  /** 删除指定行；行数不足 TRIGGER_ROW_MIN 时保留空行展示 */
+  function deleteTriggerRow(index) {
+    mutateTriggerRows((rows) => {
+      rows.splice(index, 1);
+      return rows;
+    });
+  }
+
+  /** 全删：清空全部触发行（重建后按默认 3 空行展示） */
+  function clearTriggerRows() {
+    mutateTriggerRows(() => []);
+  }
+
+  function bindAdvancedActions() {
+    advancedDisplayBtn?.addEventListener('click', () => {
+      const open = displayAdvancedPanel?.classList.contains('hidden') ?? false;
+      setAdvancedPanelOpen(open);
+      saveState();
+    });
+    document.getElementById('btn-trigger-add')?.addEventListener('click', () => {
+      addTriggerRow();
+    });
+    document.getElementById('btn-trigger-clear')?.addEventListener('click', () => {
+      clearTriggerRows();
+    });
   }
 
   function bindLogActions() {
@@ -1373,9 +1639,8 @@
   // 大流量下（数百 KB）每次全量 innerHTML 重建是 O(N) 卡顿来源：
   // 提交行放入持久容器只追加新行、字节淘汰时同步裁头；实时行独立更新；
   // 多次数据到达合并到一帧渲染。
-  // DOM 渲染上限：只保留最近 RENDER_CAP 行（切回大日志标签时避免数千节点
-  // 同步重建卡死主线程）；完整数据仍在桶中（Save/Copy/过滤不受影响）。
-  const RENDER_CAP = 500;
+  // DOM 渲染上限：默认只保留最近 1000 行（serialagent-plus.logRenderLines，
+  // 0 = 渲染数据桶全部行）；完整数据仍在桶中（Save/Copy/过滤不受影响）。
   const logEntriesContainer = document.createElement('div');
   const liveLineDiv = document.createElement('div');
   liveLineDiv.className = 'log-line rx-live-line';
@@ -1419,7 +1684,8 @@
       domRenderState.consumed = entries.length;
     }
     if (domRenderState.consumed < entries.length) {
-      const start = Math.max(domRenderState.consumed, entries.length - RENDER_CAP);
+      const cap = renderLineCap();
+      const start = cap === Infinity ? domRenderState.consumed : Math.max(domRenderState.consumed, entries.length - cap);
       const fragment = document.createDocumentFragment();
       for (let i = start; i < entries.length; i++) {
         const line = document.createElement('div');
@@ -1431,7 +1697,8 @@
       domRenderState.consumed = entries.length;
     }
     // 渲染上限裁头
-    while (logEntriesContainer.children.length > RENDER_CAP) {
+    const cap = renderLineCap();
+    while (cap !== Infinity && logEntriesContainer.children.length > cap) {
       logEntriesContainer.removeChild(logEntriesContainer.firstChild);
     }
   }
@@ -1477,9 +1744,10 @@
     logArea.innerHTML = '';
     logEntriesContainer.innerHTML = '';
 
-    // 只渲染最近 RENDER_CAP 行（过滤后），完整数据在桶中
+    // 只渲染最近 N 行（renderLineCap；0 = 全量），完整数据在桶中
     const visibleEntries = getVisibleEntries();
-    const renderEntries = visibleEntries.slice(-RENDER_CAP);
+    const cap = renderLineCap();
+    const renderEntries = cap === Infinity ? visibleEntries : visibleEntries.slice(-cap);
     const fragment = document.createDocumentFragment();
     renderEntries.forEach((entry) => {
       const line = document.createElement('div');
@@ -1698,6 +1966,22 @@
         break;
       }
 
+      case 'triggerSync': {
+        // 任一视口修改触发发送规则后，扩展广播同步所有视口
+        if (!message.monitorId || !Array.isArray(message.triggers)) { break; }
+        const bucket = bucketFor(message.monitorId);
+        bucket.triggers = normalizeTriggers(message.triggers);
+        // 展开且焦点不在触发行内时重建（避免打断输入）
+        if (
+          message.monitorId === activeMonitorId
+          && displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')
+          && !(triggerList && triggerList.contains(document.activeElement))
+        ) {
+          renderTriggerList();
+        }
+        break;
+      }
+
       case 'terminalState': {
         if (!message.monitorId || !message.state) { break; }
         bucketFor(message.monitorId).terminal = message.state;
@@ -1839,9 +2123,14 @@
       }
 
       case 'updateLogBuffer': {
-        // 后台配置项 serialagent-plus.logBufferKB 变化时由扩展推送
+        // 后台配置项 serialagent-plus.logBufferKB / logRenderLines 变化时由扩展推送
         if (typeof message.logBufferKB === 'number') {
           logBufferKB = Math.max(1, Math.min(10240, Math.floor(message.logBufferKB) || 1024));
+        }
+        if (typeof message.logRenderLines === 'number') {
+          const lines = Math.floor(message.logRenderLines);
+          logRenderLines = Number.isFinite(lines) && lines >= 0 ? Math.min(100000, lines) : 1000;
+          scheduleRender(); // 上限变化立即生效
         }
         break;
       }
@@ -1867,6 +2156,7 @@
             bucket.config = info.config || null;
             bucket.ui = info.ui || null;
             bucket.sendHistory = Array.isArray(info.sendHistory) ? info.sendHistory : [];
+            bucket.triggers = normalizeTriggers(info.triggers);
             if (info.connected) {
               bucket.connected = true;
               bucket.statusConnected = true;
@@ -1904,6 +2194,9 @@
   function applyUiOptions(options) {
     if (typeof options.collapseConfigOnConnect === 'boolean') {
       collapseConfigOnConnect = options.collapseConfigOnConnect;
+    }
+    if (typeof options.confirmDeleteMonitor === 'boolean') {
+      confirmDeleteMonitor = options.confirmDeleteMonitor;
     }
   }
 
@@ -1949,6 +2242,7 @@
     titleRenameActive = false;
     // 保存当前发送框草稿与表单配置到旧桶
     if (activeMonitorId) {
+      flushTriggerEdits(); // 防抖窗口内的触发编辑先落盘（此时 activeMonitorId 还是旧监视器）
       const oldBucket = bucketFor(activeMonitorId);
       if (sendInput) { oldBucket.sendDraft = sendInput.value; }
       oldBucket.config = collectCurrentConfig();
@@ -1985,6 +2279,10 @@
     updateSendControlsDisabled();
     renderLogArea(true);
     renderMonitors();
+    // 高级面板展开中：按新监视器的触发规则重建行
+    if (displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')) {
+      renderTriggerList();
+    }
     requestMonitorSnapshot(id);
   }
 
@@ -2024,7 +2322,11 @@
         close.title = 'Delete this monitor';
         close.addEventListener('click', (event) => {
           event.stopPropagation();
-          vscode.postMessage({ type: 'deleteMonitor', monitorId: meta.id });
+          if (!confirmDeleteMonitor) {
+            vscode.postMessage({ type: 'deleteMonitor', monitorId: meta.id });
+            return;
+          }
+          showDeleteConfirm(meta, close);
         });
         tab.appendChild(close);
       }
@@ -2052,6 +2354,79 @@
       }
     }
   }
+
+    // ---- 删除监视器确认（confirmDeleteMonitor 开启时在 × 附近弹出，替代系统模态框）----
+    let deleteConfirmPop = null;
+    let deleteConfirmOutsideHandler = null;
+
+    function hideDeleteConfirm() {
+      if (deleteConfirmPop) {
+        deleteConfirmPop.remove();
+        deleteConfirmPop = null;
+      }
+      if (deleteConfirmOutsideHandler) {
+        document.removeEventListener('mousedown', deleteConfirmOutsideHandler, true);
+        document.removeEventListener('keydown', deleteConfirmOutsideHandler, true);
+        deleteConfirmOutsideHandler = null;
+      }
+    }
+
+    function showDeleteConfirm(meta, anchorBtn) {
+      hideDeleteConfirm();
+      const pop = document.createElement('div');
+      pop.className = 'delete-confirm-pop';
+
+      const label = document.createElement('div');
+      label.className = 'delete-confirm-label';
+      label.textContent = `Delete ${meta.index}=${meta.name}?`;
+      label.title = 'The monitor and its saved serial config will be removed.';
+      pop.appendChild(label);
+
+      const actions = document.createElement('div');
+      actions.className = 'delete-confirm-actions';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn-secondary btn-compact';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', () => { hideDeleteConfirm(); });
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'btn-danger btn-compact';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.addEventListener('click', () => {
+        hideDeleteConfirm();
+        vscode.postMessage({ type: 'deleteMonitor', monitorId: meta.id });
+      });
+      actions.appendChild(cancelBtn);
+      actions.appendChild(deleteBtn);
+      pop.appendChild(actions);
+      document.body.appendChild(pop);
+      deleteConfirmPop = pop;
+
+      // 定位在 × 按钮下方，越界时向内收（避免被面板边缘裁剪）
+      const rect = anchorBtn.getBoundingClientRect();
+      const popRect = pop.getBoundingClientRect();
+      let left = rect.left + rect.width / 2 - popRect.width / 2;
+      left = Math.max(4, Math.min(left, document.documentElement.clientWidth - popRect.width - 4));
+      let top = rect.bottom + 4;
+      if (top + popRect.height > document.documentElement.clientHeight - 4) {
+        top = Math.max(4, rect.top - popRect.height - 4);
+      }
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+
+      // 外部点击 / Esc 关闭（Delete 按钮自身的 click 不受捕获阶段拦截影响）
+      deleteConfirmOutsideHandler = (event) => {
+        if (event.type === 'keydown') {
+          if (event.key === 'Escape') { hideDeleteConfirm(); }
+          return;
+        }
+        if (pop.contains(event.target)) { return; }
+        hideDeleteConfirm();
+      };
+      document.addEventListener('mousedown', deleteConfirmOutsideHandler, true);
+      document.addEventListener('keydown', deleteConfirmOutsideHandler, true);
+    }
 
   // 标签栏滚轮横向滚动（原生滚动条隐藏，顶部用自绘滑块）
   monitorTabs?.addEventListener('wheel', (event) => {

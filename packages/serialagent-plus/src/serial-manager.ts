@@ -575,23 +575,30 @@ export function portsContentFingerprint(ports: PortInfo[]): string {
     .join('\0');
 }
 
+/** 端口路径自然排序：数字段按数值比较（COM2 < COM10），大小写不敏感 */
+export function comparePortPaths(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+}
+
 function mapRawPorts(
   ports: RawSerialPortInfo[],
   windowsMetadata: Map<string, WindowsPortMetadata>,
 ): PortInfo[] {
-  return ports.map((port) => {
-    const metadata = windowsMetadata.get(port.path.toUpperCase());
-    return {
-      path: port.path,
-      manufacturer: port.manufacturer,
-      productId: port.productId,
-      vendorId: port.vendorId,
-      serialNumber: port.serialNumber,
-      pnpId: port.pnpId ?? metadata?.pnpId,
-      friendlyName: port.friendlyName ?? metadata?.friendlyName,
-      driverLabel: metadata?.driverLabel ?? normalizeDriverLabel(port.friendlyName),
-    };
-  });
+  return ports
+    .map((port) => {
+      const metadata = windowsMetadata.get(port.path.toUpperCase());
+      return {
+        path: port.path,
+        manufacturer: port.manufacturer,
+        productId: port.productId,
+        vendorId: port.vendorId,
+        serialNumber: port.serialNumber,
+        pnpId: port.pnpId ?? metadata?.pnpId,
+        friendlyName: port.friendlyName ?? metadata?.friendlyName,
+        driverLabel: metadata?.driverLabel ?? normalizeDriverLabel(port.friendlyName),
+      };
+    })
+    .sort((a, b) => comparePortPaths(a.path, b.path));
 }
 
 function normalizeDriverLabel(label?: string): string | undefined {
