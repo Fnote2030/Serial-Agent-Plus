@@ -19,6 +19,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { ISerialManager, ILogger, SerialConfig } from './types';
 import { encodeSerialText } from './text-codec';
+import { McpHttpEndpoint, readJsonBody } from './mcp-http-endpoint';
 
 /** Bridge 使用的监视器运行时（MonitorHost 结构性满足，测试可用桩实现） */
 export interface BridgeMonitorRuntime {
@@ -46,6 +47,21 @@ export class BridgeServer {
   private _host: BridgeHost;
   private _logger: ILogger;
   private _onUiClear: ((monitorId: string) => void) | null = null;
+  /** MCP over Streamable HTTP 端点（/mcp）；null = 尚未 mountMcp */
+  private _mcpEndpoint: McpHttpEndpoint | null = null;
+  /** mountMcp 传入的版本号：Bridge 重启时据此重挂 MCP 端点 */
+  private _mcpVersion: string | null = null;
+  /** 固定端口（mcp.json 稳定 url 用）；null = 随机端口 */
+  private _fixedPort: number | null = null;
+  /**
+   * token 生命周期（serialagent-plus.bridgeTokenLifetime）：
+   * - bridge-session：每次 start() 轮换（默认，旧行为）
+   * - vscode-session：同一 VS Code 窗口内稳定（activate 生成一次，手动重启 Bridge 不变）
+   * - persistent：按机器+端口持久化（跨重启稳定，mcp.json HTTP 配置可静态）
+   */
+  private _tokenLifetime: 'bridge-session' | 'vscode-session' | 'persistent' = 'bridge-session';
+  /** persistent/vscode-session 生命周期的 token 生成器（extension 注入：persistent 走 globalState，vscode-session 走窗口内内存缓存） */
+  private _tokenGenerator: ((lifetime: 'vscode-session' | 'persistent') => string) | null = null;
 
   /** 进行中的 wait 请求取消函数列表（S2.05: 优雅关闭用） */
   private _activeWaiters: Set<() => void> = new Set();
@@ -62,12 +78,16 @@ export class BridgeServer {
     authEnabled = true,
     version = '0.0.0',
     bridgeDir?: string,
+    fixedPort?: number,
   ) {
     this._host = host;
     this._logger = logger;
     this._authEnabled = authEnabled;
     this._version = version;
     this._bridgeDir = bridgeDir ?? path.join(os.homedir(), '.serialagent-plus');
+    if (fixedPort !== undefined) {
+      this._fixedPort = fixedPort;
+    }
   }
 
   /** 设置 UI 同步回调：Bridge API 清空日志时通知 Webview（携带监视器 id） */
@@ -75,6 +95,53 @@ export class BridgeServer {
 
   get port(): number { return this._port; }
   get token(): string { return this._token; }
+  /** MCP over HTTP 是否已挂载（依赖缺失时为 false） */
+  get mcpEnabled(): boolean { return this._mcpEndpoint !== null; }
+
+  /** 设置固定端口（必须在 start() 之前调用；null = 使用随机端口） */
+  setFixedPort(port: number | null): void {
+    if (this._server) {
+      throw new Error('Cannot change the fixed port while the Bridge is running');
+    }
+    this._fixedPort = port;
+  }
+
+  /** 设置 token 生命周期（必须在 start() 之前调用；默认 bridge-session = 每次启动轮换） */
+  setTokenLifetime(lifetime: 'bridge-session' | 'vscode-session' | 'persistent'): void {
+    if (this._server) {
+      throw new Error('Cannot change the token lifetime while the Bridge is running');
+    }
+    this._tokenLifetime = lifetime;
+  }
+
+  /** 设置 persistent/vscode-session 生命周期的 token 生成器（extension 注入，globalState 持久化） */
+  setTokenGenerator(generator: (lifetime: 'vscode-session' | 'persistent') => string): void {
+    this._tokenGenerator = generator;
+  }
+  /** 按 token 生命周期解析本次 start() 使用的 token */
+  private _resolveToken(): string {
+    switch (this._tokenLifetime) {
+      case 'persistent':
+      case 'vscode-session':
+        if (this._tokenGenerator) { return this._tokenGenerator(this._tokenLifetime); }
+        return crypto.randomUUID();
+      case 'bridge-session':
+      default:
+        return crypto.randomUUID();
+    }
+  }
+
+  /** 挂载 MCP over Streamable HTTP 端点（重复调用会重建端点） */
+  mountMcp(version: string): void {
+    this._mcpVersion = version;
+    this._mcpEndpoint = new McpHttpEndpoint({
+      version,
+      logger: this._logger,
+      // 工具调用的回环连接：每次调用时读内存值，Bridge 重启（端口/token 轮换）后自动指向新值
+      connection: () => ({ port: this.port, token: this.token }),
+    });
+    this._logger.appendLine('[Serial Agent Plus Bridge] MCP over Streamable HTTP mounted at /mcp');
+  }
 
   private _resolveAllowedOrigin(origin: string | undefined): string | null {
     if (!origin) { return null; }
@@ -87,33 +154,66 @@ export class BridgeServer {
   // ---- 生命周期 ----
 
   async start(): Promise<void> {
-    // H2: 重复调用保护，先关闭旧 server
-    if (this._server) { await this.stop(); }
+    // H2: 重复调用保护，先关闭旧 server（同步 stop 语义：只关 HTTP server，
+    // 不再 dispose MCP 端点——见 stop() 注释）。close 等待完成后再继续，
+    // 避免固定端口场景下旧连接未释放导致新 listen EADDRINUSE 静默回退随机端口。
+    if (this._server) {
+      this._server.removeAllListeners();
+      this._deleteBridgeFile();
+      await new Promise<void>((resolve) => {
+        this._server!.close(() => resolve());
+      });
+      this._server = null;
+    }
 
-    this._token = crypto.randomUUID();
+    this._token = this._resolveToken();
     this._instanceId = crypto.randomUUID();
 
+    // MCP 端点跟随 Bridge 生命周期：start() 保证端点存在（首次挂载或重挂）
+    // （activate 时 mountMcp 设置过 _mcpVersion；未挂载过说明依赖缺失，跳过并保持禁用）
+    if (this._mcpVersion && !this._mcpEndpoint) {
+      this.mountMcp(this._mcpVersion);
+    }
+
+    // 端口随机分配（每次启动）：stdio 启动器每次调用重读发现文件（port/token），
+    // Bridge 重启对客户端透明，无需固定端口；HTTP（/mcp）用户按 bridge.json 配置。
+    // 固定端口在多窗口场景有缺陷（每窗口扩展宿主都会起 Bridge，端口互相冲突，
+    // bridge.json 互相覆盖），故不再默认固定；bridgePort 设置保留（非 0 = 固定）。
+    const fixedPort = this._fixedPort ?? 0;
     this._server = http.createServer((req, res) => this._handleRequest(req, res));
 
-    return new Promise<void>((resolve, reject) => {
-      this._server!.listen(0, '127.0.0.1', () => {
-        const addr = this._server!.address() as { port: number };
-        this._port = addr.port;
-        this._logger.appendLine(`[Serial Agent Plus Bridge] Started on 127.0.0.1:${this._port}`);
-        this._writeBridgeFile();
-        resolve();
+    const listen = (port: number, allowFallback: boolean): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        this._server!.once('error', (err) => {
+          if (allowFallback && (err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+            this._logger.appendLine(`[Serial Agent Plus Bridge] Port ${port} in use, falling back to a random port`);
+            this._server = http.createServer((req, res) => this._handleRequest(req, res));
+            resolve(listen(0, false));
+            return;
+          }
+          reject(err);
+        });
+        this._server!.listen(port, '127.0.0.1', () => {
+          const addr = this._server!.address() as { port: number };
+          this._port = addr.port;
+          this._logger.appendLine(`[Serial Agent Plus Bridge] Started on 127.0.0.1:${this._port}`);
+          this._writeBridgeFile();
+          resolve();
+        });
       });
-      this._server!.on('error', (err) => {
-        this._logger.appendLine(`[Serial Agent Plus Bridge] Failed to start: ${err.message}`);
-        reject(err);
-      });
-    });
+
+    return listen(fixedPort, fixedPort !== 0);
   }
 
   async stop(): Promise<void> {
     // S2.05: 取消所有进行中的 wait 请求
     for (const cancel of this._activeWaiters) { cancel(); }
     this._activeWaiters.clear();
+
+    // MCP 端点不在这里 dispose：VS Code 客户端的 SSE 连接在 server.close 后
+    // 自然断开，立即 dispose 会硬断连接并让客户端状态卡住。端点本身是无状态
+    // per-request 模式（工具连接绑定本实例的内存 port/token），跨 stop/start
+    // 复用同一实例；start() 仅在端点缺失时重挂。
 
     this._deleteBridgeFile();
     return new Promise<void>((resolve) => {
@@ -210,6 +310,24 @@ export class BridgeServer {
     const url = new URL(req.url ?? '/', `http://127.0.0.1:${this._port}`);
     const pathname = url.pathname;
     const method = req.method ?? 'GET';
+
+    // MCP over Streamable HTTP（/mcp）：在 Bridge JSON 路由之前分发给 MCP 端点。
+    // MCP 协议自带 JSON-RPC 内容协商（SSE 响应等），不能走 Bridge 的 JSON 封装。
+    if (this._mcpEndpoint && pathname === '/mcp') {
+      try {
+        const parsedBody = method === 'POST' ? await readJsonBody(req) : undefined;
+        await this._mcpEndpoint.handleRequest(req, res, parsedBody);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === 'Request body too large') { return; }
+        this._logger.appendLine(`[Serial Agent Plus Bridge] MCP /mcp error: ${msg}`);
+        if (!res.headersSent) {
+          this._jsonError(res, 500, 'MCP_ERROR', `MCP endpoint error: ${msg}`);
+        }
+      }
+      return;
+    }
+
     // 失败请求的错误码要能在 Output 面板（Serial Agent Plus Bridge）里看到，
     // 便于排查浏览器/脚本调用失败（错误码本身不进 HTTP 响应以外的通道）
     (res as unknown as { __bridgeRequestLabel?: string }).__bridgeRequestLabel = `${method} ${pathname}`;
@@ -245,6 +363,7 @@ export class BridgeServer {
       else if (method === 'POST' && pathname === '/api/connect')    { await this._handleConnect(req, res); }
       else if (method === 'POST' && pathname === '/api/disconnect') { await this._handleDisconnect(req, res); }
       else if (method === 'GET'  && pathname === '/api/log')        { await this._handleLog(res, url); }
+      else if (method === 'GET'  && pathname === '/api/hex')        { await this._handleHex(res, url); }
       else if (method === 'POST' && pathname === '/api/send')       { await this._handleSend(req, res); }
       else if (method === 'GET'  && pathname === '/api/log/wait')   { await this._handleLogWait(res, url); }
       else if (method === 'POST' && pathname === '/api/send-and-wait') { await this._handleSendAndWait(req, res); }
@@ -494,6 +613,26 @@ export class BridgeServer {
     if (!rt) { return; }
     await rt.manager.disconnect();
     this._json(res, 200, { success: true, monitor: `${rt.meta.index}=${rt.meta.name}` });
+  }
+
+  /**
+   * GET /api/hex?bytes=50&monitor=
+   * 原始接收字节（hex 文本块，"41 42 0D"），与解码日志互不影响：
+   * 显示模式（文本/HEX）切换不影响此缓冲；clear_log 会一并清空。
+   */
+  private async _handleHex(res: http.ServerResponse, url: URL): Promise<void> {
+    const rt = this._resolveMonitor(res, url.searchParams.get('monitor'));
+    if (!rt) { return; }
+    const bytesParam = url.searchParams.get('bytes');
+    const parsed = bytesParam !== null ? parseInt(bytesParam, 10) : NaN;
+    // bytes=0 / 负数 → 1（最小块数）；非法或缺省 → 50
+    const blocks = Number.isFinite(parsed) ? Math.max(1, parsed) : 50;
+    const buffer = rt.manager.getHexBuffer();
+    this._json(res, 200, {
+      monitor: `${rt.meta.index}=${rt.meta.name}`,
+      blocks: buffer.slice(-blocks),
+      totalBuffered: buffer.length,
+    });
   }
 
   /** S1.07: GET /api/log?lines=50&monitor= */

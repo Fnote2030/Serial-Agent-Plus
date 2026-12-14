@@ -22,17 +22,16 @@ The actual execution chain is:
 
 ```text
 AI Client
-  -> Serial Agent Plus MCP tools
-  -> Local Bridge
-  -> Serial Agent Plus VS Code extension
+  -> MCP over Streamable HTTP (the Bridge's /mcp endpoint)
+  -> Serial Agent Plus VS Code extension (Bridge and MCP in one process)
   -> Serial port(s)
 ```
 
 Key boundaries:
 
-- The VS Code extension owns the real serial state and Bridge lifecycle.
-- `serialagent-plus-mcp` exposes stdio MCP tools and forwards them to the local
-  Bridge.
+- The VS Code extension owns the real serial state and Bridge lifecycle, and
+  serves MCP over Streamable HTTP at the Bridge's `/mcp` endpoint (same
+  process; the legacy stdio npm entry shares the same tool definitions).
 - This skill only teaches the agent how to use those MCP tools correctly.
 
 Agent rule:
@@ -83,15 +82,38 @@ Port-conflict rules (avoid mid-session surprises):
 ## Expected Environment
 
 - Serial Agent Plus VS Code extension installed and active
-- Local Bridge started by the extension
-- Serial Agent Plus MCP configured in the AI client
+- Local Bridge started by the extension (the Bridge serves the MCP service at
+  its `/mcp` endpoint)
+- An MCP client configuration pointing at `http://127.0.0.1:<port>/mcp` with
+  `Authorization: Bearer <token>`
+
+### Configuring / reconfiguring the MCP (port and token rotate on every start)
+
+The Bridge writes fresh connection info to `~/.serialagent-plus/bridge.json`
+on every start. When MCP tool calls fail with connection errors, refresh the
+client config from this file (JSON fields: `port`, `token`):
+
+- url: `http://127.0.0.1:<port>/mcp`
+- header: `Authorization: Bearer <token>`
+
+In VS Code Copilot the HTTP MCP can be reconfigured in chat: read
+`~/.serialagent-plus/bridge.json`, then update the `serialagent-plus` HTTP MCP
+(url and Authorization header) accordingly. Requires an MCP client with
+Streamable HTTP support.
 
 Typical Bridge/runtime failure hints:
 
 - the extension is not active
-- the local Bridge is not running
-- the MCP server cannot discover Bridge connection info
+- the local Bridge is not running (discovery file missing)
+- the MCP client config still points at an old port/token (re-read
+  `~/.serialagent-plus/bridge.json`)
 - the client can see the MCP server but tool calls fail
+
+Multiple windows: each VS Code window runs its own Bridge. The stdio entry always
+reaches the most recently started window's Bridge; tool results reflect that
+window's live monitors. To operate a specific window's monitors, target that
+window's `/mcp` endpoint (port and token from that window's Bridge output
+channel). Monitor definitions are shared across windows and synced on focus.
 
 ## Decide The Task Mode First
 
@@ -128,6 +150,9 @@ Typical examples:
   buffered log metrics.
 - `list_serial_ports`: inspect available serial devices before choosing a port.
 - `read_serial_log`: inspect recent buffered log lines.
+- `read_serial_hex`: inspect recently received raw bytes as HEX text blocks
+  (independent of the decoded log; use when decoded text may be unreliable,
+  e.g. binary protocols or checksums).
 - `wait_for_output`: wait for matching serial output without sending data.
 - `list_monitors`: list all Serial Monitors (index, name, connection state,
   counters, config). Call this first when several monitors exist to pick a
@@ -184,13 +209,16 @@ several, omitting it returns `MONITOR_REQUIRED` plus the candidate list — call
 4. `clear_serial_log` if old buffered output would pollute the check
 5. `send_and_wait` for request-response commands
 6. `read_serial_log` when you need broader context around the response
+7. `read_serial_hex` when the decoded text looks unreliable (binary protocol,
+   checksums, garbled multibyte data) and you need the raw bytes
 
 ### Read-only diagnosis
 
 1. `get_serial_status`
 2. `list_serial_ports` if hardware presence is in question
 3. `read_serial_log`
-4. `wait_for_output` only if the task depends on future passive output
+4. `read_serial_hex` to cross-check raw bytes against the decoded text
+5. `wait_for_output` only if the task depends on future passive output
 
 ## Failure Interpretation
 

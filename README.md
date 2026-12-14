@@ -30,7 +30,8 @@ English version: [README_EN.md](README_EN.md)
 **AI 集成（MCP + Bridge）**
 
 - 插件内嵌本地 Bridge，把真实串口状态、日志缓冲和收发能力暴露为带认证的 HTTP API
-- `Serial Agent Plus MCP` 通过 stdio 把 Bridge 能力封装成 MCP tools，AI 客户端可直接读取状态、观察 RX 日志、发送 TX 命令
+- MCP 服务已并入 Bridge 进程（`/mcp` 端点，Streamable HTTP）：AI 客户端直连插件即可，
+  无需安装独立 npm 包、不存在独立 MCP 进程；工具定义源码保留在仓库内供两个入口共用
 
 **工作流增强（Skill）**
 
@@ -68,30 +69,67 @@ VSIX 与源码构建的具体步骤见插件文档：
 
 ### 第二步：给 AI Agent 配置 MCP
 
-让 AI 自己完成配置，直接把下面这段提示词发给 AI：
+**插件激活时会自动生成 MCP 配置**：首次激活即把 `serialagent-plus` 条目写入用户级
+`mcp.json`（已存在的旧形态条目一次性迁移为下述形态，之后保持幂等，不会改动其他内容）。
+通常无需手动操作——装好插件、打开 VS Code，AI 客户端即可发现 `serialagent-plus`。
+
+如果需要手动配置（例如配置未生效、客户端不支持用户级 `mcp.json`、或改用其他客户端），
+**推荐使用 stdio 方式**——配置完全静态（不含端口/token/路径），
+可被 Settings Sync 跨设备同步而永不冲突：
+
+> [!WARNING]
+> **多窗口注意**：stdio 配置每次工具调用都重读发现文件，**始终连到最后启动的那个
+> VS Code 窗口的 Bridge**。只开一个窗口时无感知；同时开多个窗口时，聊天里的 MCP
+> 工具操作的是最后启动窗口的监视器——即使你在别的窗口提问。要精确控制某个窗口，
+> 请用 HTTP 方式直连该窗口（见下文「备选：HTTP 方式」与「多窗口说明」）。
+
+把下面这段提示词发给 AI：
 
 ```text
-Hi，请帮我配置一个 MCP。MCP 的显示名称是 serialagent-plus-mcp，完整的 JSON 格式如下：
+Hi，请帮我配置一个 MCP。MCP 的显示名称是 serialagent-plus，类型是 stdio，
+完整的 JSON 格式如下：
 {
+  "command": "node",
   "args": [
-    "-y",
-    "@fnote2030/serialagent-plus-mcp"
+    "-e",
+    "const fs = require('fs');\nconst path = require('path');\nconst home = require('os').homedir();\n// 扩展根候选：稳定版 / Insiders / VSCodium（静态探测，跨设备一致）\nconst roots = ['.vscode', '.vscode-insiders', '.vscode-oss'].map((d) => path.join(home, d, 'extensions'));\nconst re = new RegExp('^fnote2030.serialagent-plus-(\\\\d+)\\\\.(\\\\d+)\\\\.(\\\\d+)$');\nlet candidates = [];\nfor (const extRoot of roots) {\n  let dirs = [];\n  try { dirs = fs.readdirSync(extRoot); } catch (err) {}\n  for (const d of dirs) {\n    const m = re.exec(d);\n    if (m) { candidates.push({ extRoot, dir: d, v: [Number(m[1]), Number(m[2]), Number(m[3])] }); }\n  }\n}\n// 语义化版本数值排序（字典序会把 1.0.10 排在 1.0.9 之前，选错旧版本）\ncandidates.sort((a, b) => {\n  for (let i = 0; i < 3; i++) {\n    const diff = a.v[i] - b.v[i];\n    if (diff) { return diff; }\n  }\n  return 0;\n});\nif (candidates.length === 0) {\n  console.error('[Serial Agent Plus] Extension not found under ' + roots.join(' ; ') + '. Install the extension or open VS Code once.');\n  process.exit(1);\n}\nconst latest = candidates[candidates.length - 1];\ntry {\n  require(path.join(latest.extRoot, latest.dir, 'dist', 'mcp-server.js'));\n} catch (err) {\n  console.error('[Serial Agent Plus] MCP server failed to start: ' + (err && err.message ? err.message : err));\n  process.exit(1);\n}"
   ],
-  "command": "npx",
-  "startup_timeout_sec": 15,
-  "type": "stdio"
+  "startup_timeout_sec": 15
 }
 ```
 
 说明：
 
-- 这是 `Serial Agent Plus MCP`，npm 包名为 `@fnote2030/serialagent-plus-mcp`
-- 它需要配合 VS Code 插件 `Serial Agent Plus` 和本地 Bridge 一起使用：先启动插件，MCP 会读取发现文件 `~/.serialagent-plus/bridge.json` 拿到端口与 token
-- `token` 每次 Bridge 重启都会变化，MCP 每次调用前会重新读取，无需手动维护
+- MCP 服务已并入插件（`dist/mcp-server.js` 随 VSIX 分发），**无需安装 npm 包**
+- 这段配置 **100% 静态**：不含端口/token/绝对路径，多台设备使用同一账号时
+  Settings Sync 同步不会产生冲突（所有设备配置逐字节相同）
+- 端口与 token 由 stdio 进程每次调用时读取本机发现文件 `~/.serialagent-plus/bridge.json`
+  （本机 Bridge、本机 token，设备间天然隔离）；Bridge 未运行时报错，打开 VS Code 自动恢复
 
-MCP 文档：
+**备选：HTTP 方式**（需要支持 Streamable HTTP 的客户端，如 VS Code Copilot）：
 
-- [packages/serialagent-plus-mcp/README.md](packages/serialagent-plus-mcp/README.md)
+```text
+Hi，请帮我配置一个 MCP。MCP 的显示名称是 serialagent-plus，类型是 HTTP。
+配置步骤：
+1. 读取 ~/.serialagent-plus/bridge.json（JSON），拿到其中的 port 与 token 字段
+2. 配置 MCP：url 为 http://127.0.0.1:<port>/mcp，请求头 Authorization 值为 Bearer <token>
+3. 如果连接失败，提示我先打开 VS Code（插件激活后 Bridge 才在运行）
+```
+
+- Bridge 端口与 token 每次启动都会变化，HTTP 配置需要跟着更新
+  （stdio 方式无此问题，推荐优先）。两个可选设置项：`serialagent-plus.bridgeTokenLifetime`
+  = `vscode-session` / `persistent` 时 token 窗口内 / 跨重启稳定，`serialagent-plus.bridgePort`
+  固定端口（多窗口会冲突回退，不推荐）
+
+**多窗口说明**（同时开多个 VS Code 窗口时）：
+
+- 每个窗口的扩展宿主各起一个 Bridge（端口/token 独立、随机分配）
+- **stdio 配置永远连到最后启动的那个 Bridge**（发现文件按最后写入者生效）。
+  单窗口无感知；多窗口时聊天里的 MCP 工具操作的是最后启动窗口的监视器
+- 要精确控制某个窗口：改用 HTTP 方式直连该窗口——从该窗口的
+  `Serial Agent Plus Bridge` 输出频道抄下端口与 token 配置 `/mcp`
+- 监视器列表跨窗口共享（按账号持久化）：任一窗口的增删/重命名会在窗口聚焦时
+  自动同步到其他窗口；并发修改按监视器 id 合并保存，不会整份覆盖其他窗口的变更
 
 ### 第三步：把 Skill 喂给 AI
 
@@ -112,9 +150,8 @@ MCP 文档：
 
 ```text
 AI IDE / Agent Client
-    -> Serial Agent Plus MCP
-    -> Local Bridge
-    -> Serial Agent Plus VS Code Extension
+    -> MCP tools（stdio 启动器 或 /mcp HTTP 端点，两者工具一致）
+    -> Serial Agent Plus VS Code Extension（Bridge 与 MCP 同进程）
     -> Serial Device
 ```
 
@@ -122,17 +159,24 @@ AI IDE / Agent Client
 
 - 读取串口状态
 - 观察 RX 日志
+- 读取原始接收字节（`read_serial_hex`，与解码日志互不影响）
 - 发送 TX 命令
 - 基于证据形成调试结论
 
-## 三个交付物
+**端口与 token 的动态性**：Bridge 端口每次启动随机分配（多窗口安全），token 每次启动轮换
+——两者都写入发现文件 `~/.serialagent-plus/bridge.json`。stdio 启动器每次工具调用重读该
+文件，所以这些变化对客户端透明；HTTP 方式则需要按发现文件更新配置（也可用两个设置项
+改造：`serialagent-plus.bridgeTokenLifetime` = `vscode-session`/`persistent` 让 token
+窗口内/跨重启稳定，`serialagent-plus.bridgePort` 固定端口——固定端口在多窗口同时运行时会
+冲突回退，不推荐）。
 
-当前仓库会从同一个源码仓发布 3 个强关联交付物，版本号统一为 **1.0.0**：
+## 两个交付物
+
+当前仓库发布 2 个强关联交付物，版本号统一为 **1.0.0**：
 
 | 交付物 | 包名 / 标识 | 产物 |
 | --- | --- | --- |
-| VS Code 插件 | `Fnote2030.serialagent-plus` | `serialagent-plus-<version>.vsix` |
-| MCP 服务端 | `@fnote2030/serialagent-plus-mcp` | npm 包（`npx` 直接运行） |
+| VS Code 插件（含 MCP 服务） | `Fnote2030.serialagent-plus` | `serialagent-plus-<version>.vsix` |
 | Skill | `serialagent-plus-skill`（仓库内 `private` 包） | `SKILL.md` + 提示词资源 |
 
 ### 1. Serial Agent Plus
@@ -143,6 +187,7 @@ AI IDE / Agent Client
 - 本地串口状态
 - 日志缓冲
 - Bridge 生命周期
+- MCP 服务（`/mcp` 端点，Streamable HTTP）
 
 源码：
 
@@ -152,19 +197,7 @@ AI IDE / Agent Client
 
 - [packages/serialagent-plus/README.md](packages/serialagent-plus/README.md)
 
-### 2. Serial Agent Plus MCP
-
-这是 AI 集成层。它通过 MCP 对外暴露串口和日志工具，并把调用转发给本地 Bridge。
-
-源码：
-
-- [packages/serialagent-plus-mcp](packages/serialagent-plus-mcp)
-
-文档：
-
-- [packages/serialagent-plus-mcp/README.md](packages/serialagent-plus-mcp/README.md)
-
-### 3. Serial Agent Plus Skill
+### 2. Serial Agent Plus Skill
 
 这是工作流增强层。它帮助 AI 或代理判断当前任务属于只读检查还是开环串口操作，并更稳定地使用插件和 MCP，但它本身不是运行时。
 
@@ -176,7 +209,14 @@ AI IDE / Agent Client
 
 - [packages/serialagent-plus-skill/README.md](packages/serialagent-plus-skill/README.md)
 
-## 为什么是 3 个交付物，但仍然保留 1 个源码仓
+### MCP 工具定义源码（不再独立发布）
+
+MCP 工具定义的单一事实来源保留在 [packages/serialagent-plus-mcp](packages/serialagent-plus-mcp)：
+插件的 `/mcp` 端点与历史 stdio 入口共用这份定义，保证工具列表/参数一致。
+npm 包 `@fnote2030/serialagent-plus-mcp` 已停止更新（`read_serial_hex` 等新工具只在
+插件内置的 `/mcp` 提供），请改用上文「备选：HTTP 方式」的配置（或第一步的 stdio 配置）。
+
+## 为什么是 2 个交付物，但仍然保留 1 个源码仓
 
 `Serial Agent Plus` 需要同时服务三种使用方式：
 
@@ -184,20 +224,20 @@ AI IDE / Agent Client
 - AI Agent 通过 MCP 调用串口能力
 - 团队或代理通过 Skill 复用同一套调试工作流
 
-当前不拆成 3 个源码仓，是因为：
+MCP 已并入插件进程后，交付物收敛为插件与 Skill 两个；不拆仓是因为：
 
-- 插件和 MCP 在运行时仍然强耦合
-- Skill 现在是工作流增强层，不是独立运行时
-- 单仓更适合保持版本、README、Issue 和架构文档同步
+- MCP 工具定义与插件 Bridge 强耦合（同一进程内互调）
+- Skill 是工作流增强层，不是独立运行时
+- 单仓更适合保持版本、README 和架构文档同步
 
 ## 仓库结构
 
 ```text
 packages/
-  serialagent-plus/          # VS Code 插件（串口 UI、Bridge 运行时）
-  serialagent-plus-mcp/      # MCP 服务端（stdio -> Bridge HTTP）
+  serialagent-plus/          # VS Code 插件（串口 UI、Bridge + MCP 运行时）
+  serialagent-plus-mcp/      # MCP 工具定义源码（插件 /mcp 与历史 stdio 共用）
   serialagent-plus-skill/    # Skill 工作流与提示词资源
-tests/                       # Vitest 单元测试（11 个文件 / 152 项用例）
+tests/                       # Vitest 单元测试
 tsconfig.base.json           # 各包共享的 TypeScript 配置
 tsconfig.bridge.json         # 独立运行 Bridge 的人机联调脚本配置
 vitest.config.ts

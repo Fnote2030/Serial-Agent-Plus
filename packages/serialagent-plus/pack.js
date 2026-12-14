@@ -41,6 +41,22 @@ for (const item of copyItems) {
   }
 }
 
+// MCP 工具定义单一来源：复制 workspace 兄弟包源码到临时目录同级（webpack alias 解析用）
+const mcpSrcDir = path.resolve(srcDir, '..', 'serialagent-plus-mcp');
+const mcpTmpDir = path.resolve(tmpDir, '..', 'serialagent-plus-mcp');
+// 清理上次残留（避免已删除的源文件/过期依赖混入本次打包）
+if (fs.existsSync(mcpTmpDir)) { fs.rmSync(mcpTmpDir, { recursive: true, force: true }); }
+if (fs.existsSync(path.join(mcpSrcDir, 'src'))) {
+  console.log('[2b] Copying MCP tool definitions (source of truth for both servers)...');
+  fs.mkdirSync(mcpTmpDir, { recursive: true });
+  copyDir(path.join(mcpSrcDir, 'src'), path.join(mcpTmpDir, 'src'));
+  // 保留 package.json：name/bin 字段让 webpack 的描述文件解析在该目录生效，
+  // 独立 npm install 时 SDK 依赖也从这里补齐
+  fs.copyFileSync(path.join(mcpSrcDir, 'package.json'), path.join(mcpTmpDir, 'package.json'));
+  console.log('[2c] Installing MCP runtime deps for bundling...');
+  exec('npm install --no-package-lock --omit=dev', mcpTmpDir);
+}
+
 // 写入独立 tsconfig.json（不继承 workspace 根目录）
 fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), JSON.stringify({
   compilerOptions: {
@@ -63,6 +79,13 @@ fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), JSON.stringify({
   include: ['src/**/*'],
 }, null, 2));
 
+// MCP HTTP 端点复用 workspace 兄弟包的工具定义（webpack alias 指向 ../serialagent-plus-mcp），
+// 独立安装环境需要同样的运行时依赖
+const pkg = JSON.parse(fs.readFileSync(path.join(tmpDir, 'package.json'), 'utf8'));
+pkg.dependencies['@modelcontextprotocol/sdk'] = '^1.12.1';
+pkg.dependencies['zod'] = '^3.24.0 || ^4';
+fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify(pkg, null, 2), 'utf8');
+
 // [3] 安装全部依赖（含 devDependencies，用于编译 TS）
 console.log('[3/5] Installing all dependencies (standalone, no workspace)...');
 exec('npm install --no-package-lock', tmpDir);
@@ -70,7 +93,6 @@ exec('npm install --no-package-lock', tmpDir);
 // [4] 用 webpack 打包（将 serialport 纯 JS 内联进 extension.js，只 externalize 含 .node 的 bindings-cpp）
 console.log('[4/5] Building with webpack...');
 exec('npm exec -- webpack --config webpack.config.js', tmpDir);
-
 // [5] 打包 VSIX
 console.log('[5/5] Packaging VSIX...');
 exec(`npx @vscode/vsce package --skip-license --out "${vsixOut}"`, tmpDir);

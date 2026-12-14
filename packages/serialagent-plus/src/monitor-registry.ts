@@ -33,6 +33,14 @@ export interface SequenceRow {
   comment: string;
 }
 
+/** 快捷指令：一键发送的预置内容 */
+export interface QuickCommand {
+  id: string;
+  label: string;
+  value: string;
+  hexSend?: boolean;
+}
+
 /** 单个 Serial Monitor 的元数据（不含运行时状态，可整体持久化） */
 export interface MonitorMeta {
   /** 内部稳定 id（uuid），消息路由用，永不变 */
@@ -49,6 +57,8 @@ export interface MonitorMeta {
   triggers: TriggerRule[];
   /** 该监视器独立的顺序发送行（≤ 20 行） */
   sequences: SequenceRow[];
+  /** 该监视器独立的快捷指令（≤ 12 条） */
+  quickCommands: QuickCommand[];
 }
 
 /** Registry 持久化适配器（globalState 或测试用内存实现） */
@@ -65,9 +75,19 @@ export interface RegistryEvents {
 export const MAX_MONITORS = 10;
 export const MAX_TRIGGER_RULES = 20;
 export const MAX_SEQUENCE_ROWS = 20;
+export const MAX_QUICK_COMMANDS = 12;
 const MONITORS_KEY = 'monitors';
 const LEGACY_CONFIG_KEY = 'serialConfig';
 const LEGACY_SEND_HISTORY_KEY = 'sendHistory';
+/** 旧全局快捷指令键（多监视器共用一份），迁移入各监视器后删除 */
+const LEGACY_QUICK_COMMANDS_KEY = 'quickCommands';
+/**
+ * 多窗口删除墓碑：本窗口删除的监视器 id + 时间戳。
+ * 其他窗口可能持有含该监视器的陈旧内存副本（保存时会整体写回），墓碑让
+ * 各窗口的合并保存继续剔除它；TTL 后清理（足够所有活跃窗口完成传播）。
+ */
+const TOMBSTONES_KEY = 'monitorTombstones';
+const TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function defaultName(index: number): string {
   return `Serial Monitor${index}`;
@@ -108,6 +128,20 @@ export function normalizeSequenceRows(input: unknown): SequenceRow[] {
   });
 }
 
+/** 规整快捷指令：裁剪条数/字段长度（脏数据不落盘） */
+export function normalizeQuickCommands(input: unknown): QuickCommand[] {
+  if (!Array.isArray(input)) { return []; }
+  return input.slice(0, MAX_QUICK_COMMANDS).map((raw) => {
+    const row = (raw ?? {}) as Partial<QuickCommand>;
+    return {
+      id: typeof row.id === 'string' && row.id ? row.id : '',
+      label: typeof row.label === 'string' ? row.label.slice(0, 64) : '',
+      value: typeof row.value === 'string' ? row.value.slice(0, 4096) : '',
+      hexSend: row.hexSend === true,
+    };
+  }).filter((row) => row.id && row.label && row.value);
+}
+
 /**
  * 多 Serial Monitor 注册表（纯逻辑，不含 UI/串口运行时）。
  * - index 与默认 name 均按"最小空闲"独立分配（1..10）
@@ -116,6 +150,8 @@ export function normalizeSequenceRows(input: unknown): SequenceRow[] {
  */
 export class MonitorRegistry {
   private _metas: MonitorMeta[] = [];
+  /** 删除墓碑：id → 删除时间戳（多窗口删除传播用） */
+  private _tombstones: Map<string, number> = new Map();
 
   constructor(
     private readonly _storage: MonitorStorage,
@@ -174,6 +210,7 @@ export class MonitorRegistry {
       sendHistory: [],
       triggers: [],
       sequences: [],
+      quickCommands: [],
     };
     this._metas.push(meta);
     this._save();
@@ -190,6 +227,8 @@ export class MonitorRegistry {
     if (this._metas.length === before) {
       throw new Error(`Monitor not found: ${id}`);
     }
+    // 墓碑：让其他持有陈旧副本的窗口在合并保存时不再复活该监视器
+    this._tombstones.set(id, Date.now());
     this._save();
   }
 
@@ -267,6 +306,17 @@ export class MonitorRegistry {
     };
   }
 
+  /** 更新某监视器快捷指令并持久化（最多 12 条，字段已规整） */
+  updateQuickCommands(id: string, commands: QuickCommand[]): QuickCommand[] {
+    const meta = this.get(id);
+    if (!meta) {
+      return [];
+    }
+    meta.quickCommands = normalizeQuickCommands(commands);
+    this._save();
+    return meta.quickCommands.map((command) => ({ ...command }));
+  }
+
   /** 标题展示格式：1=Serial Monitor1 */
   static displayLabel(meta: MonitorMeta): string {
     return `${meta.index}=${meta.name}`;
@@ -294,29 +344,124 @@ export class MonitorRegistry {
     throw new Error('No free default name');
   }
 
+  /**
+   * 合并保存（多窗口防覆盖）：保存前重读存储按 id 合并——
+   * - 本窗口内存副本对它持有的监视器权威（编辑以本窗为准）
+   * - 存储中本窗没有的监视器 = 其他窗口新增 → 保留（冲突 index 顺延重排）
+   * - 墓碑中的 id（本窗或他窗删除）→ 剔除
+   * 单窗口行为不变（存储与内存一致时合并结果 = 原内存副本）。
+   */
   private _save(): void {
-    void this._storage.update(MONITORS_KEY, this._metas);
+    // 先并入他窗写入存储的墓碑：他窗删除的监视器，本窗陈旧内存副本也不得复活
+    this._mergeStoredTombstones();
+    const memoryIds = new Set(this._metas.map((m) => m.id));
+    const persisted = this._readPersisted();
+    const merged: MonitorMeta[] = this._metas.filter((m) => !this._tombstones.has(m.id));
+    const usedIndexes = new Set(merged.map((m) => m.index));
+    for (const meta of persisted) {
+      if (merged.length >= MAX_MONITORS) { break; }
+      if (memoryIds.has(meta.id) || this._tombstones.has(meta.id)) { continue; }
+      // 其他窗口新增：index 冲突（两窗并发各建一个同号监视器）时顺延重排
+      let index = meta.index;
+      if (usedIndexes.has(index)) {
+        index = 1;
+        while (usedIndexes.has(index) && index <= MAX_MONITORS) { index++; }
+      }
+      usedIndexes.add(index);
+      merged.push({ ...meta, index });
+    }
+    void this._storage.update(MONITORS_KEY, merged);
+    this._persistTombstones();
     this._events.onMetasChanged?.();
+  }
+
+  /** 从存储读取并规整监视器（保存前合并/聚焦刷新共用；不修改内存） */
+  private _readPersisted(): MonitorMeta[] {
+    const saved = this._storage.get<MonitorMeta[] | null>(MONITORS_KEY, null);
+    if (!Array.isArray(saved)) { return []; }
+    return saved
+      .filter((m) => m && m.id && typeof m.index === 'number' && typeof m.name === 'string')
+      .map((m) => ({
+        ...m,
+        config: { ...DEFAULT_CONFIG, ...(m.config ?? {}) },
+        sendHistory: Array.isArray(m.sendHistory) ? m.sendHistory : [],
+        triggers: normalizeTriggerRules(m.triggers),
+        sequences: normalizeSequenceRows(m.sequences),
+        quickCommands: normalizeQuickCommands(m.quickCommands),
+      }));
+  }
+
+  /**
+   * 多窗口同步：从存储重载监视器（窗口聚焦时由宿主调用）。
+   * 存储为他窗与本窗合并保存后的最新结果；返回是否有变化。
+   */
+  refresh(): boolean {
+    const stored = this._readPersisted().filter((m) => !this._tombstones.has(m.id));
+    if (stored.length === 0) { return false; } // 存储异常/空：保持现状
+    // 合并他窗墓碑（他窗删除的监视器已不在存储里；墓碑防止本窗陈旧副本下次保存时复活）
+    this._mergeStoredTombstones();
+    const before = this._signature();
+    this._metas = stored;
+    return this._signature() !== before;
+  }
+
+  /** 并入存储中他窗记录的墓碑（本地已有则保留本地时间戳） */
+  private _mergeStoredTombstones(): void {
+    for (const { id, at } of this._readTombstoneEntries()) {
+      if (!this._tombstones.has(id)) { this._tombstones.set(id, at); }
+    }
+  }
+
+  private _signature(): string {
+    return JSON.stringify([...this._metas].sort((a, b) => a.index - b.index));
+  }
+
+  /** 读取存储中的墓碑条目（已剔除过期项） */
+  private _readTombstoneEntries(): Array<{ id: string; at: number }> {
+    const raw = this._storage.get<Array<{ id?: unknown; at?: unknown }>>(TOMBSTONES_KEY, []);
+    if (!Array.isArray(raw)) { return []; }
+    const now = Date.now();
+    return raw
+      .filter((e) => e && typeof e.id === 'string' && typeof e.at === 'number' && now - e.at < TOMBSTONE_TTL_MS)
+      .map((e) => ({ id: e.id as string, at: e.at as number }));
+  }
+
+  /** 墓碑落盘：本窗 + 存储中的他窗条目合并，剔除过期 */
+  private _persistTombstones(): void {
+    const merged = new Map(this._tombstones);
+    for (const { id, at } of this._readTombstoneEntries()) {
+      if (!merged.has(id)) { merged.set(id, at); }
+    }
+    const now = Date.now();
+    for (const [id, at] of [...merged]) {
+      if (now - at >= TOMBSTONE_TTL_MS) { merged.delete(id); }
+    }
+    this._tombstones = merged;
+    const entries = [...merged.entries()]
+      .map(([id, at]) => ({ id, at }))
+      .sort((a, b) => a.at - b.at);
+    void this._storage.update(TOMBSTONES_KEY, entries);
   }
 
   /** 读取持久化数据；无 monitors 记录时从旧单监视器配置迁移 */
   private _load(): void {
+    // 墓碑先于监视器加载：防止他窗陈旧保存复活的监视器在本窗也复活
+    for (const { id, at } of this._readTombstoneEntries()) {
+      this._tombstones.set(id, at);
+    }
     const saved = this._storage.get<MonitorMeta[] | null>(MONITORS_KEY, null);
     if (Array.isArray(saved) && saved.length > 0) {
-      this._metas = saved
-        .filter((m) => m && m.id && typeof m.index === 'number' && typeof m.name === 'string')
-        .map((m) => ({
-          ...m,
-          config: { ...DEFAULT_CONFIG, ...(m.config ?? {}) },
-          sendHistory: Array.isArray(m.sendHistory) ? m.sendHistory : [],
-          triggers: normalizeTriggerRules(m.triggers),
-          sequences: normalizeSequenceRows(m.sequences),
-        }));
+      const persisted = this._readPersisted();
+      const live = persisted.filter((m) => !this._tombstones.has(m.id));
+      // 墓碑全部滤空（异常数据）时以存储为准，维持"至少 1 个监视器"不变量
+      this._metas = live.length > 0 ? live : persisted;
+      this._migrateLegacyQuickCommands();
       return;
     }
     // 迁移：旧单监视器 serialConfig + sendHistory → 1=Serial Monitor1
     const legacy = this._storage.get<Partial<SerialConfig> | null>(LEGACY_CONFIG_KEY, null);
     const legacyHistory = this._storage.get<string[]>(LEGACY_SEND_HISTORY_KEY, []);
+    const legacyQuickCommands = normalizeQuickCommands(this._storage.get<unknown>(LEGACY_QUICK_COMMANDS_KEY, []));
     this._metas = [{
       id: crypto.randomUUID(),
       index: 1,
@@ -325,7 +470,23 @@ export class MonitorRegistry {
       sendHistory: Array.isArray(legacyHistory) ? legacyHistory.slice(-50) : [],
       triggers: [],
       sequences: [],
+      quickCommands: legacyQuickCommands,
     }];
     void this._storage.update(MONITORS_KEY, this._metas);
+    if (legacyQuickCommands.length > 0) {
+      void this._storage.update(LEGACY_QUICK_COMMANDS_KEY, undefined);
+    }
+  }
+
+  /** 旧全局快捷指令（多监视器共用一份）迁移入第一个监视器并删除旧键 */
+  private _migrateLegacyQuickCommands(): void {
+    const legacy = this._storage.get<unknown>(LEGACY_QUICK_COMMANDS_KEY, null);
+    if (!Array.isArray(legacy) || legacy.length === 0) { return; }
+    const first = this.list()[0];
+    if (first && first.quickCommands.length === 0) {
+      first.quickCommands = normalizeQuickCommands(legacy);
+      this._save();
+    }
+    void this._storage.update(LEGACY_QUICK_COMMANDS_KEY, undefined);
   }
 }

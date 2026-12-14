@@ -167,4 +167,126 @@ describe('MonitorRegistry persistence', () => {
     expect(reg2.list()[0].config.port).toBe('COM3');
     expect(reg2.list()[0].sendHistory).toEqual(['hello']);
   });
+
+  it('stores quick commands per monitor and caps at 12', () => {
+    const storage = memoryStorage();
+    const reg = new MonitorRegistry(storage);
+    const first = reg.list()[0];
+    const second = reg.create();
+
+    const cmds = Array.from({ length: 15 }, (_, i) => ({ id: `c${i + 1}`, label: `L${i + 1}`, value: `cmd${i + 1}` }));
+    const saved = reg.updateQuickCommands(first.id, cmds);
+    expect(saved).toHaveLength(12);
+    expect(saved[0]).toMatchObject({ id: 'c1', label: 'L1', value: 'cmd1' });
+
+    // 每个监视器独立；未知 id 返回空列表
+    expect(reg.get(second.id)!.quickCommands).toEqual([]);
+    reg.updateQuickCommands(second.id, [{ id: 'x', label: 'X', value: 'ATZ', hexSend: true }]);
+    expect(reg.get(first.id)!.quickCommands).toHaveLength(12);
+    expect(reg.get(second.id)!.quickCommands).toEqual([{ id: 'x', label: 'X', value: 'ATZ', hexSend: true }]);
+    expect(reg.updateQuickCommands('no-such', [{ id: 'a', label: 'a', value: 'b' }])).toEqual([]);
+
+    // 持久化往返 + 脏数据规整（缺 id/label/value 的条目被剔除）
+    reg.updateQuickCommands(first.id, [{ label: 'no-id', value: 'v' }, { id: 'c2', label: 'L2', value: 'cmd2' }]);
+    const reg2 = new MonitorRegistry(storage);
+    expect(reg2.list()[0].quickCommands).toEqual([{ id: 'c2', label: 'L2', value: 'cmd2', hexSend: false }]);
+  });
+
+  it('migrates the legacy global quickCommands key into monitor 1 and deletes it', () => {
+    const storage = memoryStorage({
+      serialConfig: { ...DEFAULT_CONFIG },
+      quickCommands: [{ id: 'old1', label: 'Legacy', value: 'AT', hexSend: false }],
+    });
+    const reg = new MonitorRegistry(storage);
+    expect(reg.list()[0].quickCommands).toEqual([{ id: 'old1', label: 'Legacy', value: 'AT', hexSend: false }]);
+    // 旧键已清空（globalState update(key, undefined) 即删除），重载不再迁移
+    expect(storage.data.get('quickCommands')).toBeUndefined();
+    const reg2 = new MonitorRegistry(storage);
+    expect(reg2.list()[0].quickCommands).toHaveLength(1);
+  });
+});
+
+describe('multi-window registry coexistence (merge-on-save + tombstones + refresh)', () => {
+  /** 读存储里的监视器（模拟另一个新窗口加载到的内容） */
+  const storedMonitors = (storage: ReturnType<typeof memoryStorage>) =>
+    (storage.data.get('monitors') as Array<{ id: string; index: number }>) ?? [];
+
+  it('a stale window saving does not clobber another window\'s additions', () => {
+    const storage = memoryStorage();
+    const windowA = new MonitorRegistry(storage); // A 先加载（1 个监视器）
+    const windowB = new MonitorRegistry(storage); // B 后加载（同 1 个）
+
+    const added = windowA.create('A-new'); // A 新建并保存
+
+    // B 仍持有旧副本（不知晓 A 的新监视器），触发任意保存
+    windowB.updateSendHistory(windowB.list()[0].id, ['x']);
+
+    // 修复前：B 整份写回 → A-new 从存储消失；修复后：按 id 合并保留
+    expect(storedMonitors(storage).map((m) => m.id)).toContain(added.id);
+    expect(storedMonitors(storage)).toHaveLength(2);
+  });
+
+  it('a stale window saving does not resurrect a monitor deleted by another window', () => {
+    const storage = memoryStorage();
+    const windowA = new MonitorRegistry(storage);
+    const windowB = new MonitorRegistry(storage);
+    const extra = windowA.create('To-delete');
+    windowB.refresh(); // B 此刻知晓两个监视器（持陈旧副本的场景）
+
+    windowA.delete(extra.id); // A 删除 + 墓碑
+
+    // B 仍持有含 extra 的副本，触发保存
+    windowB.updateSendHistory(windowB.list()[0].id, ['y']);
+
+    // 修复前：B 整份写回 → extra 复活；修复后：墓碑继续剔除
+    expect(storedMonitors(storage).map((m) => m.id)).not.toContain(extra.id);
+    expect(storedMonitors(storage)).toHaveLength(1);
+    // 新窗口加载也不会看到它
+    expect(new MonitorRegistry(storage).list()).toHaveLength(1);
+  });
+
+  it('refresh() picks up additions and deletions from other windows', () => {
+    const storage = memoryStorage();
+    const windowA = new MonitorRegistry(storage);
+    const windowB = new MonitorRegistry(storage);
+
+    const added = windowA.create('A-add-1');
+    windowA.create('A-add-2');
+    expect(windowB.refresh()).toBe(true);
+    expect(windowB.list().map((m) => m.name)).toEqual(['Serial Monitor1', 'A-add-1', 'A-add-2']);
+
+    windowA.delete(added.id);
+    expect(windowB.refresh()).toBe(true);
+    expect(windowB.list().map((m) => m.name)).toEqual(['Serial Monitor1', 'A-add-2']);
+
+    // 无变化时刷新返回 false（聚焦轮询的幂等性）
+    expect(windowB.refresh()).toBe(false);
+  });
+
+  it('concurrent same-index creation in two windows gets a non-conflicting index on save', () => {
+    const storage = memoryStorage();
+    const windowA = new MonitorRegistry(storage);
+    const windowB = new MonitorRegistry(storage);
+
+    windowA.create(); // A: index 2
+    windowB.create(); // B 也不知道 A 的新建：也是 index 2 → B 保存时重排
+    const indexes = storedMonitors(storage).map((m) => m.index).sort((a, b) => a - b);
+    expect(indexes).toEqual([1, 2, 3]);
+  });
+
+  it('expired tombstones stop suppressing (TTL propagation window)', () => {
+    const storage = memoryStorage();
+    const reg = new MonitorRegistry(storage);
+    const first = reg.list()[0];
+    const second = reg.create('Will-stay');
+    reg.delete(second.id);
+    // 手工把墓碑时间戳改为 8 天前（超过 7 天 TTL）
+    const tombstones = storage.data.get('monitorTombstones') as Array<{ id: string; at: number }>;
+    storage.data.set('monitorTombstones', tombstones.map((t) => ({ ...t, at: Date.now() - 8 * 24 * 3600 * 1000 })));
+
+    // 过期墓碑不再过滤；存储里该监视器也早已被剔除（删除即写盘），新窗口只看到 1 个
+    const reg2 = new MonitorRegistry(storage);
+    expect(reg2.list()).toHaveLength(1);
+    expect(reg2.refresh()).toBe(false);
+  });
 });

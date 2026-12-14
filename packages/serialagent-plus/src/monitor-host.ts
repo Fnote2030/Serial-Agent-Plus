@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { SerialManager } from './serial-manager';
-import { MonitorRegistry, MonitorMeta, MonitorStorage, TriggerRule, SequenceRow } from './monitor-registry';
+import { MonitorRegistry, MonitorMeta, MonitorStorage, TriggerRule, SequenceRow, QuickCommand } from './monitor-registry';
 import { TerminalSession } from './terminal-session';
 import { SerialConfig, SerialEncoding } from './types';
 import { decodeSerialText, encodeSerialText } from './text-codec';
@@ -174,6 +174,35 @@ export class MonitorHost implements vscode.Disposable {
     const meta = this._registry.rename(id, name);
     this._emitMetas();
     return this.viewInfo(meta);
+  }
+
+  /**
+   * 多窗口同步：从共享存储刷新监视器（窗口聚焦时由扩展调用）。
+   * 其他窗口的增删/重命名即时可见；运行时随之补建/清理
+   * （清理与 deleteMonitor 同语义：静默断开 + 停周期/触发/序列）。
+   */
+  refreshMonitors(): boolean {
+    if (!this._registry.refresh()) { return false; }
+    const metas = this._registry.list();
+    const alive = new Set(metas.map((m) => m.id));
+    for (const [id, rt] of [...this._runtimes]) {
+      if (!alive.has(id)) {
+        this._stopPeriodic(rt);
+        this._clearTriggerTimers(rt);
+        this._stopSequenceSilent(rt);
+        void rt.manager.disconnect();
+        rt.session.dispose();
+        this._runtimes.delete(id);
+      } else {
+        // 元数据对象换新引用（名称/序号以最新存储为准）；连接与显示设置仍由本窗运行时持有
+        rt.meta = this._registry.get(id) ?? rt.meta;
+      }
+    }
+    for (const meta of metas) {
+      if (!this._runtimes.has(meta.id)) { this._spawn(meta); }
+    }
+    this._emitMetas();
+    return true;
   }
 
   /** 更新监视器显示类配置（bridge config 端点用）：manager 生效 + 持久化 */
@@ -436,6 +465,11 @@ export class MonitorHost implements vscode.Disposable {
   sendSequenceRow(id: string, data: string, hex: boolean): void {
     if (!data.trim()) { return; }
     this._sendAndEchoLog(id, data, hex, 'SEQ');
+  }
+
+  /** 更新某监视器快捷指令：写注册表（持久化）并返回规整后的列表 */
+  setQuickCommands(id: string, commands: unknown[]): QuickCommand[] {
+    return this._registry.updateQuickCommands(id, commands as QuickCommand[]);
   }
 
   /** 更新顺序发送行：写注册表（持久化）+ 同步运行时副本；结构变化时停止运行中的序列 */

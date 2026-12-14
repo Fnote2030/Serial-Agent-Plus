@@ -29,10 +29,10 @@ function parseSchema(shape: Record<string, unknown>) {
 }
 
 describe('MCP tools registration and bridge mapping', () => {
-  it('should register all 15 tools (9 core + 6 monitor management)', () => {
+  it('should register all 16 tools (10 core + 6 monitor management)', () => {
     const server = new FakeMcpServer();
     registerTools(server as any, vi.fn() as any);
-    expect(server.tools.size).toBe(15);
+    expect(server.tools.size).toBe(16);
 
     expect([...server.tools.keys()].sort()).toEqual([
       'clear_serial_log',
@@ -44,6 +44,7 @@ describe('MCP tools registration and bridge mapping', () => {
       'get_serial_status',
       'list_monitors',
       'list_serial_ports',
+      'read_serial_hex',
       'read_serial_log',
       'rename_monitor',
       'send_and_wait',

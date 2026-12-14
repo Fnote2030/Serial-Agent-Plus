@@ -29,7 +29,6 @@ const DEFAULT_BAUDRATES = [
 
 const MAX_SEND_HISTORY = 20;
 const MAX_SERIAL_PROFILES = 10;
-const MAX_QUICK_COMMANDS = 12;
 /** 编辑器区已打开监视器面板的持久化键（重启后恢复） */
 const OPEN_PANELS_KEY = 'openEditorMonitors';
 
@@ -37,13 +36,6 @@ interface SerialProfile {
   id: string;
   name: string;
   config: SerialConfig;
-}
-
-interface QuickCommand {
-  id: string;
-  label: string;
-  value: string;
-  hexSend?: boolean;
 }
 
 export type AccordionPanel = 'monitor';
@@ -596,14 +588,6 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     return this._context.globalState.get<SerialProfile[]>('serialProfiles', []);
   }
 
-  private _saveQuickCommands(commands: QuickCommand[]): void {
-    void this._context.globalState.update('quickCommands', commands.slice(0, MAX_QUICK_COMMANDS));
-  }
-
-  private _loadQuickCommands(): QuickCommand[] {
-    return this._context.globalState.get<QuickCommand[]>('quickCommands', []);
-  }
-
   private _loadPanelUiState(): SerialPanelUiState {
     return this._normalizePanelUiState(this._context.globalState.get<Partial<SerialPanelUiState>>('serialPanelUiState', {}));
   }
@@ -741,6 +725,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         sendHistory: rt.meta.sendHistory,
         triggers: rt.meta.triggers,
         sequences: rt.meta.sequences,
+        quickCommands: rt.meta.quickCommands,
         ui: this._uiStates.get(info.id) ?? null,
       };
     });
@@ -748,7 +733,6 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       type: 'restoreState',
       monitors,
       serialProfiles: this._loadSerialProfiles(),
-      quickCommands: this._loadQuickCommands(),
       uiState: this._loadPanelUiState(),
       options: this._readUiOptions(),
     });
@@ -983,9 +967,10 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         }
 
         case 'saveQuickCommands': {
-          this._saveQuickCommands(data.commands ?? []);
-          // 广播：另一视口的快捷指令列表同步更新
-          this.postMessage({ type: 'quickCommandsSync', commands: data.commands ?? [] });
+          // 快捷指令按监视器持久化（注册表），广播到所有视口
+          if (!monitorId || !Array.isArray(data.commands)) { break; }
+          const saved = this._host.setQuickCommands(monitorId, data.commands);
+          this.postMessage({ type: 'quickCommandsSync', monitorId, commands: saved });
           break;
         }
 

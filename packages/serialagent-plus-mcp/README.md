@@ -2,6 +2,13 @@
 
 English version: [README_EN.md](README_EN.md)
 
+> **状态：停止更新（frozen）。** MCP 服务已并入 VS Code 插件——插件激活后 Bridge 在
+> `/mcp` 端点直接提供 Streamable HTTP 形态的 MCP（工具列表含 `read_serial_hex` 等，
+> 随插件即时更新）。请改用插件的 HTTP 配置（见 [根 README](../../README.md) 第二步）。
+> npm 包 `@fnote2030/serialagent-plus-mcp` 不再发布新版本，且已发布的旧版不含新工具。
+> 本仓库中的源码保留为 MCP 工具定义的**单一事实来源**：插件内置的 `/mcp` 端点与这个
+> 历史 stdio 入口共用同一份 `registerTools`。
+
 > **声明**：本包是 **Serial Agent Plus** 的 MCP 服务端。Serial Agent Plus 是 [Rance-OwO/Serial-Agent](https://github.com/Rance-OwO/Serial-Agent) 的非官方衍生版，主要增强串口功能；上游版权归原项目所有，本仓库保留原始版权声明。
 
 `Serial Agent Plus MCP` 是 `Serial Agent Plus` 平台的 MCP 服务端。它通过 stdio 暴露串口相关工具，并把请求转发给 VS Code 插件 `Serial Agent Plus` 启动的本地 Bridge。

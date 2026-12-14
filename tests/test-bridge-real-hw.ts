@@ -30,6 +30,7 @@ class RealSerialManager implements ISerialManager {
   private _port: any = null;
   private _config: SerialConfig = { ...DEFAULT_CONFIG };
   private _logBuffer: string[] = [];
+  private _hexBuffer: string[] = [];
   private _rxBuffer: Buffer = Buffer.alloc(0);
   private _rxBytes = 0;
   private _txBytes = 0;
@@ -137,8 +138,11 @@ class RealSerialManager implements ISerialManager {
 
   getLogBuffer(): string[] { return [...this._logBuffer]; }
 
+  getHexBuffer(): string[] { return [...this._hexBuffer]; }
+
   clearLog(): void {
     this._logBuffer = [];
+    this._hexBuffer = [];
     this._rxBuffer = Buffer.alloc(0);
   }
 
@@ -174,6 +178,13 @@ class RealSerialManager implements ISerialManager {
 
   /** 按行分割串口数据，推入 logBuffer 并通知订阅者 */
   private _processData(chunk: Buffer): void {
+    // 原始字节先行入 hex 缓冲（与真实 SerialManager 一致：与解码日志解耦）
+    const hexBlock = Array.from(chunk)
+      .map((byte) => byte.toString(16).padStart(2, '0').toUpperCase())
+      .join(' ');
+    this._hexBuffer.push(hexBlock);
+    if (this._hexBuffer.length > 200) { this._hexBuffer.shift(); }
+
     this._rxBuffer = Buffer.concat([this._rxBuffer, chunk]);
     let idx: number;
     while ((idx = this._rxBuffer.indexOf(0x0A)) !== -1) {

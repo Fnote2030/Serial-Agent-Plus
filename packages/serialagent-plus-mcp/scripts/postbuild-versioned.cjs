@@ -52,8 +52,11 @@ const compatibilitySource = `#!/usr/bin/env node
 
 // Mark the direct-run scenario for the bundle's autostart check
 // (see scripts/postbuild-versioned.cjs). Library imports do not set this,
-// so requiring the package from other code never starts the server.
-process.env.SERIALAGENT_PLUS_MCP_AUTOSTART = '1';
+// so requiring the package from other code never starts the server;
+// an explicit '0' (opt-out) is respected and never overridden.
+if (process.env.SERIALAGENT_PLUS_MCP_AUTOSTART !== '0') {
+  process.env.SERIALAGENT_PLUS_MCP_AUTOSTART = '1';
+}
 module.exports = require('./${versionedEntryName}');
 `;
 fs.writeFileSync(compatibilityEntryPath, compatibilitySource, 'utf8');

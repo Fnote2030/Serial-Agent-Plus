@@ -1,7 +1,9 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { BridgeServer } from './bridge-server';
 import { MonitorHost } from './monitor-host';
 import { SerialPanelProvider } from './serial-panel-provider';
+import { ensureMcpJsonBootstrap } from './mcp-launcher';
 
 const bridgeOutputChannel = vscode.window.createOutputChannel('Serial Agent Plus Bridge');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -72,8 +74,69 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(monitorHost);
   syncMonitorContextKeys();
 
+  // 多窗口监视器同步：窗口聚焦时从共享存储刷新（他窗的增删/重命名即时可见；
+  // 保存侧由注册表按监视器 id 合并 + 删除墓碑，杜绝整份覆盖他窗变更）
+  context.subscriptions.push(
+    vscode.window.onDidChangeWindowState((state) => {
+      if (state.focused) { monitorHost.refreshMonitors(); }
+    }),
+  );
+
   // P3：bridge 按监视器路由（MonitorHost 实现 BridgeHost 接口）
   bridgeServer = new BridgeServer(monitorHost, bridgeOutputChannel, true, extensionPkgVersion);
+  // 端口默认随机（多窗口安全：每窗口扩展宿主独立 Bridge）；stdio 启动器每次调用
+  // 读发现文件（port/token），Bridge 重启对客户端透明，无需固定端口。
+  // serialagent-plus.bridgePort 设置保留：非 0 时固定（不推荐，多窗口会冲突）。
+  const bridgePort = vscode.workspace.getConfiguration('serialagent-plus').get<number>('bridgePort', 0);
+  if (bridgePort > 0) {
+    bridgeServer.setFixedPort(bridgePort);
+  }
+  // token 生命周期（bridge-session=每次启动轮换（默认）/ vscode-session / persistent）：
+  // persistent 时 token 由 globalState 持久化（按机器+端口，HTTP mcp.json 可静态）；
+  // vscode-session 时用窗口内内存缓存（扩展宿主随窗口启停：窗口内重启 Bridge 不变，
+  // 重启 VS Code 后自然轮换——不能用 globalState，那会跨重启持久、跨窗口共享）；
+  // bridge-session（默认）时每次 start 轮换——stdio 启动器每次调用重读发现文件，无需改配置
+  const tokenLifetime = vscode.workspace
+    .getConfiguration('serialagent-plus')
+    .get<'bridge-session' | 'vscode-session' | 'persistent'>('bridgeTokenLifetime', 'bridge-session');
+  bridgeServer.setTokenLifetime(tokenLifetime);
+  let vscodeSessionToken = '';
+  bridgeServer.setTokenGenerator((lifetime) => {
+    if (lifetime === 'vscode-session') {
+      // 窗口内一次（内存缓存）：随扩展宿主生命周期轮换
+      if (!vscodeSessionToken) { vscodeSessionToken = require('crypto').randomUUID(); }
+      return vscodeSessionToken;
+    }
+    // persistent：按机器+端口持久化（globalState，跨重启稳定）
+    const key = `bridgeToken:${bridgePort}`;
+    const existing = context.globalState.get<string>(key, '');
+    if (existing) { return existing; }
+    const token = require('crypto').randomUUID();
+    void context.globalState.update(key, token);
+    return token;
+  });
+  // MCP over Streamable HTTP 并入 Bridge 进程（/mcp）：支持 HTTP 传输的客户端直连
+  try {
+    bridgeServer.mountMcp(extensionPkgVersion);
+  } catch (err) {
+    bridgeOutputChannel.appendLine(
+      `[Serial Agent Plus Bridge] MCP endpoint unavailable: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  // MCP stdio 稳定启动器（路径 A 最终形态）：mcp.json 条目 100% 静态且跨设备
+  // 完全一致（node -e 内联引导：展开 home → 找最新版本插件 → require mcp-server.js），
+  // Settings Sync 同步无冲突；端口/token 由进程运行时读本机 bridge.json，设备间隔离
+  try {
+    // mcp.json 写入本编辑器实际使用的 User 目录（globalStorageUri =
+    // <用户数据目录>/User/globalStorage/<扩展id>，向上两级即 User 目录）：
+    // 稳定版 / Insiders / VSCodium / 便携模式通吃，不做平台路径猜测
+    const mcpJsonDir = path.resolve(context.globalStorageUri.fsPath, '..', '..');
+    ensureMcpJsonBootstrap({ logger: bridgeOutputChannel, userDir: mcpJsonDir });
+  } catch (err) {
+    bridgeOutputChannel.appendLine(
+      `[Serial Agent Plus MCP] stdio bootstrap failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 
   const provider = new SerialPanelProvider(context, monitorHost, () => { updateStatusBarAggregate(); });
   serialPanelProviderRef = provider;

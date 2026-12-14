@@ -75,6 +75,9 @@ export class SerialManager implements SerialRuntime {
   private _port: SerialPortClass | null = null;
   private _logBuffer: string[] = [];
   private _logBufferBytes = 0;
+  /** 原始接收字节环形缓冲（hex 文本块，"41 42 0D"），与解码日志互不影响 */
+  private _hexBuffer: string[] = [];
+  private _hexBufferBytes = 0;
   private _rxBuffer: Buffer = Buffer.alloc(0);
   private _config: SerialConfig = { ...DEFAULT_CONFIG };
   private _rxFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -283,7 +286,38 @@ export class SerialManager implements SerialRuntime {
   get txBytes(): number { return this._txBytes; }
 
   getLogBuffer(): string[] { return [...this._logBuffer]; }
-  clearLog(): void { this._logBuffer = []; this._logBufferBytes = 0; }
+  clearLog(): void {
+    this._logBuffer = [];
+    this._logBufferBytes = 0;
+    this._clearHexBuffer();
+  }
+
+  /** 原始接收字节的 hex 文本块（"41 42 0D"），与解码日志互不影响 */
+  getHexBuffer(): string[] { return [...this._hexBuffer]; }
+
+  private _clearHexBuffer(): void {
+    this._hexBuffer = [];
+    this._hexBufferBytes = 0;
+  }
+
+  /** 原始接收 chunk → hex 文本入环形缓冲（每 chunk 一块，按字节上限裁剪最旧块） */
+  private _pushHexBuffer(chunk: Buffer): void {
+    if (chunk.length === 0) { return; }
+    const block = Array.from(chunk)
+      .map((byte) => byte.toString(16).padStart(2, '0').toUpperCase())
+      .join(' ');
+    this._hexBuffer.push(block);
+    this._hexBufferBytes += Buffer.byteLength(block, 'utf8');
+    while (this._hexBuffer.length > 1 && this._hexBufferBytes > this._hexBufferLimitBytes()) {
+      this._hexBufferBytes -= Buffer.byteLength(this._hexBuffer[0], 'utf8');
+      this._hexBuffer.shift();
+    }
+  }
+
+  /** hex 缓冲上限：跟随 logBufferKB（与日志缓冲同量级裁剪） */
+  private _hexBufferLimitBytes(): number {
+    return this._logBufferLimitBytes();
+  }
 
   resetCounters(): void {
     this._rxBytes = 0;
@@ -345,6 +379,8 @@ export class SerialManager implements SerialRuntime {
   }
 
   private _processReceivedData(chunk: Buffer): void {
+    // 原始字节先行捕获：与显示模式/解码完全解耦（hex 缓冲始终记录真实字节）
+    this._pushHexBuffer(chunk);
     if (this._config.hexMode) {
       // HEX 模式：字节累积到当前行，空闲超过 rxIdleWrapMs 才换行提交，
       // 20ms 部分刷新先行送出增量（webview 实时行 / MCP 订阅可见）

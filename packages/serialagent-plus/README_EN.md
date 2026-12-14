@@ -62,7 +62,7 @@ If your goal is "AI participates in the real debugging loop", you need the next 
 
 - Tab bar manages monitors: `+` on the Serial Monitor header row to add (disabled at 10), per-tab `×` to delete (silently disconnects; hidden when only one remains), double-click a tab to rename (uniqueness enforced); the header row shows `index=name` like the tabs (the index is fixed) and double-clicking it renames too — the new name syncs to tabs, header rows and editor panel titles
 - Index and default title are both smallest-free allocated (shown as `1=Serial Monitor1`); renaming keeps the index prefix and the index never changes
-- Each monitor owns its serial config, log buffer, send history, and terminal session; a port already opened by another monitor is rejected with the owner named
+- Each monitor owns its serial config, log buffer, send history, terminal session, quick commands, trigger rules, and sequence rows, plus per-monitor panel open states (config drawer / advanced panel / history dropdown); legacy global quick commands migrate into the first monitor automatically. A port already opened by another monitor is rejected with the owner named. Monitor definitions are shared across windows: additions/deletions/renames sync to other windows on focus, and concurrent edits merge per monitor (deletions propagate via tombstones) instead of overwriting each other wholesale
 - Connection settings (port / baud rate / frame / flow control) persist per monitor: after a reload the port dropdown still points at the device used last time; if that device is gone the port is cleared with a `[WARN]` log line (baud and other preferences stay, so you only pick the new device). Auto-connecting on startup is controlled by `serialagent-plus.autoConnectOnStartup` (off by default)
 - The sidebar tabs and editor-area panels are two viewports of the same monitors: log/terminal snapshots, send draft/history, display/send/view options, serial config form, quick commands and `Cycle` state all sync in real time; the periodic timer runs once in the extension host, so two open viewports still send only once per tick
 - The circuit-board icon (`Serial Monitor`) on the editor tab bar opens a dropdown right below the button listing every monitor by index (`Monitor 1`…); picking one opens it in the editor area. The trailing `Select Serial Monitor...` entry lists monitors with their names and connection state (contributed menu labels are static in VS Code, so they cannot follow renames or connection changes — the detailed view lives there). Inside the sidebar the monitor title-row button opens the current monitor directly (hidden inside editor-area panels); placement follows `serialagent-plus.monitorOpenTarget` (`active` current group / `beside` new group to the right)
@@ -101,6 +101,17 @@ The image below is the serial panel itself. It can be used as a daily serial too
 
 - The extension is the real runtime that owns serial state and log buffers
 - If the extension is not running, MCP may start successfully but tool calls will still fail
+
+> [!WARNING]
+> **Multiple-window behavior**: every VS Code window's extension host starts its own
+> Bridge (independent random port/token), and the discovery file `bridge.json` follows
+> last-writer-wins — the stdio MCP re-reads it on every tool call, so it **always routes
+> to the most recently started window's Bridge**. This is invisible with a single window;
+> with several windows open, AI tool calls operate on the last-started window's monitors,
+> regardless of the window you ask from (connection state, logs, and counters are that
+> window's live data). To control a specific window: copy its port and token from that
+> window's `Serial Agent Plus Bridge` output channel and connect over HTTP to its `/mcp`
+> endpoint (see "Multiple windows" in the root README).
 
 If you want the AI closed loop later, this Bridge is the key middle layer.  
 It is not a normal webpage for direct browser use. It is a local API runtime with authentication.
@@ -309,7 +320,19 @@ If you access it directly without `Authorization: Bearer <token>`, it returns an
 The common reason is that the extension is not running, or it is running but the Bridge is not ready yet.  
 MCP is only the tool exposure layer. The real serial state and log buffer live in the extension-side local runtime.
 
-### 3. What if `bridge.json` does not exist
+### 3. With several VS Code windows open, why does the AI see state from a different window than mine
+
+The stdio MCP re-reads `bridge.json` on every tool call, and that file follows
+last-writer-wins — so it **always routes to the most recently started window's Bridge**.
+The AI reads that window's live state, regardless of the window you ask from. This is
+not stale or cached data: connection state, logs, and counters are the target window's
+live data; the monitor list itself is shared across windows (synced on focus).
+
+To control a specific window: copy its port and token from that window's
+`Serial Agent Plus Bridge` output channel and have the AI connect over HTTP to that
+window's `http://127.0.0.1:<port>/mcp`.
+
+### 4. What if `bridge.json` does not exist
 
 First confirm:
 
@@ -319,12 +342,12 @@ First confirm:
 
 If the discovery file is missing, it usually means the Bridge has not started yet, not that the MCP docs are wrong.
 
-### 4. I only want to use it as a serial tool. Do I still need MCP and Skill
+### 5. I only want to use it as a serial tool. Do I still need MCP and Skill
 
 No.  
 If you only do local serial connection, log observation, and command sending, the extension itself is enough.
 
-### 5. What is the difference between the sidebar panel and the editor-area panel
+### 6. What is the difference between the sidebar panel and the editor-area panel
 
 They are simply two viewports of the same monitor: log and terminal state, send draft and history, all options, the serial config form, quick commands and `Cycle` state sync in real time, and the periodic timer runs once in the extension host so two open viewports still send only once per tick. The editor-area panel hides the tab strip and the "open in editor area" button, while the sidebar keeps multi-monitor tab management.
 

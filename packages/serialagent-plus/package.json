@@ -200,6 +200,26 @@
           "scope": "machine",
           "markdownDescription": "Serial Monitor 在编辑器区的打开位置：`active` 复用当前编辑器组，`beside` 在右侧新建编辑器组。\n\nWhere a Serial Monitor opens in the editor area: `active` reuses the current editor group, `beside` opens a new group to the right."
         },
+        "serialagent-plus.bridgePort": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "scope": "machine",
+          "markdownDescription": "Bridge 端口。`0`（默认）= 每次启动随机分配（推荐：多窗口安全，stdio MCP 启动器每次调用自动读取最新端口）。设为具体端口（如 50901）则固定使用——不推荐：多个 VS Code 窗口同时运行时端口会冲突，后启动的窗口自动回退随机端口。 · Bridge port. `0` (default) = random per start (recommended: multi-window safe; the stdio MCP launcher reads the actual port each call). Set a number to pin it — not recommended with multiple VS Code windows."
+        },
+        "serialagent-plus.bridgeTokenLifetime": {
+          "type": "string",
+          "default": "bridge-session",
+          "enum": ["bridge-session", "vscode-session", "persistent"],
+          "enumDescriptions": [
+            "每次 Bridge 启动轮换（默认，最安全）。stdio 启动器每次调用重读发现文件，无需改配置；HTTP MCP 用户需更新 mcp.json 的 header。 · Rotate on every Bridge start (default, most secure). The stdio launcher re-reads the discovery file per call; HTTP MCP users must refresh the mcp.json header.",
+            "跟随 VS Code 窗口：窗口内重启 Bridge 不变，重启 VS Code 后轮换。HTTP MCP 在窗口内稳定。 · Stable within the VS Code window; rotates when VS Code restarts.",
+            "按机器+端口持久化（globalState，跨重启稳定）：HTTP MCP 的 mcp.json 完全静态，多机 Settings Sync 各设备 token 独立。 · Persisted per machine+port in globalState: the HTTP mcp.json becomes fully static and sync-safe across machines."
+          ],
+          "scope": "machine",
+          "markdownDescription": "Bridge token 的生命周期。 · Lifetime of the Bridge token.\n\n- `bridge-session`（默认）：每次 Bridge 启动轮换——stdio 启动器无需任何配置变更；HTTP MCP 需要更新 header。\n- `vscode-session`：VS Code 窗口内稳定。\n- `persistent`：按机器+端口持久化，HTTP mcp.json 完全静态（多机 sync 安全，各设备 token 独立）。\n\n更改后需重启 VS Code。 · Restart VS Code after changing."
+        },
         "serialagent-plus.language": {
           "type": "string",
           "default": "auto",
@@ -284,9 +304,11 @@
     "watch": "tsc -p tsconfig.json -w"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
     "@vscode/codicons": "^0.0.36",
     "iconv-lite": "^0.7.2",
-    "serialport": "^12.0.0"
+    "serialport": "^12.0.0",
+    "zod": "^3.24.0 || ^4"
   },
   "repository": {
     "type": "git",

@@ -2,6 +2,15 @@
 
 中文版本：[README.md](README.md)
 
+> **Status: frozen.** The MCP service has been merged into the VS Code extension —
+> when the extension activates, the Bridge serves MCP over Streamable HTTP at the
+> `/mcp` endpoint (tool list includes `read_serial_hex` and updates with the extension).
+> Use the extension's HTTP configuration instead (see [root README](../../README.md), step 2).
+> The npm package `@fnote2030/serialagent-plus-mcp` no longer receives updates, and the
+> published version predates the new tools. The source here remains the **single source of
+> truth** for the MCP tool definitions: the extension's `/mcp` endpoint and this legacy
+> stdio entry share the same `registerTools`.
+
 > **Note**: This package is the MCP server of **Serial Agent Plus**, an unofficial fork of [Rance-OwO/Serial-Agent](https://github.com/Rance-OwO/Serial-Agent) focused on enhanced serial features. All credit for the original project belongs to the upstream authors; this repository keeps the original copyright notices.
 
 `Serial Agent Plus MCP` is the MCP server for the `Serial Agent Plus` platform. It exposes

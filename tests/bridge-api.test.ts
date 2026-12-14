@@ -157,6 +157,7 @@ describe('Bridge Server API', () => {
     mock = new MockSerialManager();
     logger = new SilentLogger();
     bridge = new BridgeServer(new SingleMonitorHost(mock) as never, logger, true, '0.0.0', createTempBridgeDir());
+    bridge.mountMcp('0.0.0');
     await bridge.start();
     port = bridge.port;
     token = bridge.token;
@@ -355,6 +356,213 @@ describe('Bridge Server API', () => {
       expect(res.status).toBe(200);
       expect(res.data.lines).toHaveLength(50);
       expect(res.data.lines[0]).toBe('Log 30');
+    });
+  });
+
+  // ======== MCP over Streamable HTTP（/mcp）========
+
+  describe('MCP endpoint (/mcp)', () => {
+    it('未认证请求返回 401（与 REST API 同一 token 中间件）', async () => {
+      const res = await httpRequest(port, 'POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      expect(res.status).toBe(401);
+    });
+
+    it('initialize 握手返回 MCP 服务信息与工具能力', async () => {
+      const res = await httpRequest(port, 'POST', '/mcp', {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'test-client', version: '0.0.0' },
+        },
+      }, { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json, text/event-stream' });
+      expect(res.status).toBe(200);
+      // 响应可能是 JSON 或 SSE 包装；两种形式都包含 serverInfo
+      const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      expect(text).toContain('serialagent-plus');
+    });
+
+    it('tools/list 包含 read_serial_hex 与 read_serial_log', async () => {
+      const res = await httpRequest(port, 'POST', '/mcp', {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+        params: {},
+      }, { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json, text/event-stream' });
+      expect(res.status).toBe(200);
+      const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      expect(text).toContain('read_serial_hex');
+      expect(text).toContain('read_serial_log');
+    });
+
+    it('tools/call 经 /mcp 执行工具并通过绑定本实例的回环 requester 返回 Bridge API 结果', async () => {
+      // 回归：工具调用必须走本 Bridge 实例（内存 port/token 回环），
+      // 而不是读磁盘发现文件（多窗口时"最后写入者获胜"会路由到别的实例）。
+      // 本机可能正运行真实 Bridge（发现文件有效）——默认 requester 会拿到
+      // 真实实例的状态而"假通过"，故用独有标记端口断言路由目标必为本实例
+      mock.updateSettings({ port: 'COM-ROUTE-PROBE-THIS-INSTANCE' });
+      const res = await httpRequest(port, 'POST', '/mcp', {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'get_serial_status', arguments: {} },
+      }, { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json, text/event-stream' });
+      expect(res.status).toBe(200);
+      const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      expect(text).toContain('COM-ROUTE-PROBE-THIS-INSTANCE');
+      expect(text).not.toContain('isError');
+    });
+
+    it('连续多个请求都能成功（无状态模式：按请求独立 server/transport）', async () => {
+      // 回归：McpServer 同一时刻只支持一个 transport，共享实例会让第二个请求 500。
+      const probe = (id: number, method: string) => httpRequest(port, 'POST', '/mcp', {
+        jsonrpc: '2.0', id, method, params: {},
+      }, { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json, text/event-stream' });
+
+      const first = await probe(10, 'initialize');
+      expect(first.status).toBe(200);
+      const second = await probe(11, 'tools/list');
+      expect(second.status).toBe(200);
+      const third = await probe(12, 'tools/list');
+      expect(third.status).toBe(200);
+    });
+  });
+
+  // ======== GET /api/hex（原始接收字节）========
+
+  describe('GET /api/hex', () => {
+    it('缓冲区为空时应返回空数组', async () => {
+      const res = await authRequest('GET', '/api/hex');
+      expect(res.status).toBe(200);
+      expect(res.data.blocks).toEqual([]);
+      expect(res.data.totalBuffered).toBe(0);
+    });
+
+    it('返回结构与 /api/log 一致（monitor/blocks/totalBuffered）', async () => {
+      const res = await authRequest('GET', '/api/hex?bytes=1');
+      expect(res.status).toBe(200);
+      expect(res.data).toHaveProperty('monitor', expect.stringMatching(/^\d+=/));
+      expect(Array.isArray(res.data.blocks)).toBe(true);
+      expect(typeof res.data.totalBuffered).toBe('number');
+    });
+  });
+
+  // ======== Bridge 重启周期：MCP 端点重挂（/mcp 端口/token 轮换）========
+
+  describe('MCP endpoint across a stop/start cycle', () => {
+    it('remounts /mcp after restart; old token becomes invalid', async () => {
+      const dir = createTempBridgeDir();
+      const host = new SingleMonitorHost(new MockSerialManager()) as never;
+      const cycleBridge = new BridgeServer(host, new SilentLogger(), true, '0.0.0', dir);
+      cycleBridge.mountMcp('0.0.0');
+      await cycleBridge.start();
+      const oldToken = cycleBridge.token;
+      const oldPort = cycleBridge.port;
+
+      await cycleBridge.stop();
+      await cycleBridge.start();
+
+      // MCP 端点跨 stop/start 存活（无状态 per-request 端点；start() 仅在缺失时重挂）
+      expect(cycleBridge.mcpEnabled).toBe(true);
+
+      const probe = (tok: string) => httpRequest(cycleBridge.port, 'POST', '/mcp', {
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '0' } },
+      }, { 'Authorization': `Bearer ${tok}`, 'Accept': 'application/json, text/event-stream' });
+
+      const res = await probe(cycleBridge.token);
+      expect(res.status).toBe(200);
+      const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      expect(text).toContain('serialagent-plus');
+
+      // 旧 token 已失效（401）——这正是 mcp.json 需要自动重写的原因
+      const stale = await probe(oldToken);
+      expect(stale.status).toBe(401);
+
+      await cycleBridge.stop();
+    });
+
+    it('fixed port: restarts reuse the same port; falls back when occupied', async () => {
+      const dir = createTempBridgeDir();
+      const host = new SingleMonitorHost(new MockSerialManager()) as never;
+      const fixedBridge = new BridgeServer(host, new SilentLogger(), true, '0.0.0', dir, 50991);
+      fixedBridge.mountMcp('0.0.0');
+
+      await fixedBridge.start();
+      expect(fixedBridge.port).toBe(50991);
+
+      // 重启后端口保持不变（mcp.json url 因此恒定）
+      await fixedBridge.stop();
+      await fixedBridge.start();
+      expect(fixedBridge.port).toBe(50991);
+
+      // 端口被占用（本实例自己占着 50991 的另一个 server）：回退随机端口
+      const occupied = new BridgeServer(new SingleMonitorHost(new MockSerialManager()) as never, new SilentLogger(), true, '0.0.0', dir, 50991);
+      occupied.mountMcp('0.0.0');
+      await occupied.start();
+      expect(occupied.port).not.toBe(50991);
+      expect(occupied.port).toBeGreaterThan(0);
+
+      await occupied.stop();
+      await fixedBridge.stop();
+    });
+  });
+
+  // ======== token 生命周期（serialagent-plus.bridgeTokenLifetime）========
+
+  describe('token lifetime', () => {
+    it('bridge-session (default): token rotates on every start', async () => {
+      const dir = createTempBridgeDir();
+      const b = new BridgeServer(new SingleMonitorHost(new MockSerialManager()) as never, new SilentLogger(), true, '0.0.0', dir);
+      await b.start();
+      const first = b.token;
+      await b.stop();
+      await b.start();
+      expect(b.token).not.toBe(first);
+      await b.stop();
+    });
+
+    it('persistent: token stays stable across restarts (per generator)', async () => {
+      const dir = createTempBridgeDir();
+      const b = new BridgeServer(new SingleMonitorHost(new MockSerialManager()) as never, new SilentLogger(), true, '0.0.0', dir);
+      b.setTokenLifetime('persistent');
+      const persisted = { value: '' };
+      b.setTokenGenerator(() => {
+        if (!persisted.value) { persisted.value = require('crypto').randomUUID(); }
+        return persisted.value;
+      });
+
+      await b.start();
+      const first = b.token;
+      await b.stop();
+      await b.start();
+      expect(b.token).toBe(first); // 跨重启稳定
+      await b.stop();
+    });
+
+    it('vscode-session: token stable across bridge restarts within the window', async () => {
+      const dir = createTempBridgeDir();
+      const b = new BridgeServer(new SingleMonitorHost(new MockSerialManager()) as never, new SilentLogger(), true, '0.0.0', dir);
+      b.setTokenLifetime('vscode-session');
+      // 模拟 extension 注入的生成器：globalState 缓存（窗口内一次生成，之后返回缓存值）
+      const state = new Map<string, string>();
+      b.setTokenGenerator(() => {
+        const key = 'bridgeToken:vscode-session';
+        const existing = state.get(key);
+        if (existing) { return existing; }
+        const token = require('crypto').randomUUID();
+        state.set(key, token);
+        return token;
+      });
+
+      await b.start();
+      const first = b.token;
+      await b.stop();
+      await b.start();
+      expect(b.token).toBe(first); // 窗口内重启 Bridge 不变
+      await b.stop();
     });
   });
 

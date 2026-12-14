@@ -94,31 +94,46 @@ function readBridgeConfig(): BridgeConfig {
   return JSON.parse(fs.readFileSync(bridgePath, 'utf8')) as BridgeConfig;
 }
 
-/**
- * 向 Bridge Server 发送 HTTP 请求（S1.11）
- *
- * 所有 MCP Tool 共用此函数：
- * - 自动读取发现文件获取端口和 token
- * - 自动携带 Authorization header
- * - 统一错误处理
- */
+/** Bridge 连接信息（端口 + token）；来源由调用方决定（发现文件 / 内存值） */
+export interface BridgeConnection {
+  port: number;
+  token: string;
+}
+
 async function bridgeRequest(
   method: 'GET' | 'POST' | 'DELETE',
   apiPath: string,
   body?: object,
   timeoutMs = 5000,
 ): Promise<unknown> {
-  const config = readBridgeConfig();
+  return bridgeRequestWith(readBridgeConfig(), method, apiPath, body, timeoutMs);
+}
 
+/**
+ * 向 Bridge Server 发送 HTTP 请求（S1.11）
+ *
+ * 所有 MCP Tool 共用此函数：
+ * - 连接信息（端口/token）由 connection 注入（stdio 入口来自发现文件，
+ *   /mcp HTTP 端点来自本 Bridge 实例的内存值）
+ * - 自动携带 Authorization header
+ * - 统一错误处理
+ */
+async function bridgeRequestWith(
+  connection: BridgeConnection,
+  method: 'GET' | 'POST' | 'DELETE',
+  apiPath: string,
+  body?: object,
+  timeoutMs = 5000,
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
         hostname: '127.0.0.1',
-        port: config.port,
+        port: connection.port,
         path: apiPath,
         method,
         headers: {
-          'Authorization': `Bearer ${config.token}`,
+          'Authorization': `Bearer ${connection.token}`,
           'Content-Type': 'application/json',
         },
         timeout: timeoutMs,
@@ -161,8 +176,8 @@ async function bridgeRequest(
 }
 
 /** MCP Tool 响应类型 */
-type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
-type ToolBridgeRequester = (
+export type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+export type ToolBridgeRequester = (
   method: 'GET' | 'POST' | 'DELETE',
   apiPath: string,
   body?: object,
@@ -191,6 +206,33 @@ async function toolBridgeRequest(
       isError: true,
     };
   }
+}
+
+/**
+ * 创建绑定固定连接来源的 Tool requester（插件 /mcp HTTP 端点用）。
+ *
+ * 与默认 requester（每次调用重读磁盘发现文件）不同：端口/token 由
+ * resolveConnection 注入——/mcp 端点传入本 Bridge 实例的内存值。
+ * 多窗口场景下发现文件是"最后写入者获胜"，读文件会把工具调用路由到
+ * 别的窗口的 Bridge；注入内存值保证调用始终落在本实例上。
+ */
+export function createBridgeRequester(
+  resolveConnection: () => BridgeConnection,
+): ToolBridgeRequester {
+  return async (method, apiPath, body, timeoutMs) => {
+    try {
+      const result = await bridgeRequestWith(resolveConnection(), method, apiPath, body, timeoutMs);
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        content: [{ type: 'text' as const, text: msg }],
+        isError: true,
+      };
+    }
+  };
 }
 
 // ============================================================
@@ -286,6 +328,21 @@ export function registerTools(
     monitor: monitorParam,
   },
   async ({ lines, monitor }) => requester('GET', withMonitor(`/api/log?lines=${lines}`, monitor)),
+  );
+
+/**
+ * read_serial_hex — 读取原始接收字节（HEX 文本块）
+ * AI 使用场景：需要协议级字节时（解码文本可疑/校验和/二进制协议），
+ * 与 read_serial_log 并行使用可同时观察解码文本与原始字节
+ */
+  targetServer.tool(
+  'read_serial_hex',
+  'Read-only. Returns recently received raw bytes as HEX text blocks (e.g. "41 42 0D"), independent of the decoded log display mode. Use alongside read_serial_log when decoded text may be unreliable (binary protocols, checksums). Does not modify device state.',
+  {
+    bytes: z.number().optional().default(50).describe('Number of recent HEX blocks to return (each block = one RX chunk), default 50'),
+    monitor: monitorParam,
+  },
+  async ({ bytes, monitor }) => requester('GET', withMonitor(`/api/hex?bytes=${bytes}`, monitor)),
   );
 
 /**
@@ -449,9 +506,11 @@ if (require.main === module) {
     console.error('[Serial Agent Plus MCP] Failed to start:', error);
     process.exit(1);
   });
-} else if (process.env.SERIALAGENT_PLUS_MCP_AUTOSTART !== '0') {
-  // postbuild 的兼容入口（dist/index.js）通过本变量标记直接运行场景：
-  // bundle 被 require 时若标记存在则同样启动服务器（bin / 全局安装 / npx 启动）。
+} else if (process.env.SERIALAGENT_PLUS_MCP_AUTOSTART === '1') {
+  // postbuild 的兼容入口（dist/index.js shim）把"直接运行"场景标记为 '1'：
+  // bin / npm start / npx 都经 shim require，shim 设标记后同样启动服务器。
+  // 库引用（如插件 /mcp 端点）不设标记，绝不在宿主进程里启动 stdio 服务器
+  // （require 前显式置 '0' 为强 opt-out，shim 亦不会覆盖）。
   main().catch((error) => {
     console.error('[Serial Agent Plus MCP] Failed to start:', error);
     process.exit(1);

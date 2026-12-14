@@ -81,6 +81,8 @@ export interface ISerialManager {
   disconnect(): Promise<void>;
   send(data: string, hexMode: boolean, lineEnding: string): Promise<boolean>;
   getLogBuffer(): string[];
+  /** 原始接收字节 hex 文本块（"41 42 0D"），与解码日志互不影响 */
+  getHexBuffer(): string[];
   clearLog(): void;
   resetCounters(): void;
   updateSettings(partial: Partial<SerialConfig>): void;

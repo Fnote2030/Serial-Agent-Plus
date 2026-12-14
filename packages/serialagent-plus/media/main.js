@@ -122,6 +122,7 @@
   const quickCommandHexInput = /** @type {HTMLInputElement} */ (document.getElementById('quick-command-hex'));
   const quickCommandSaveBtn = document.getElementById('btn-quick-command-save');
   const quickCommandResetBtn = document.getElementById('btn-quick-command-reset');
+  const quickCommandEditor = document.getElementById('quick-command-editor');
 
   const monitorTabs = document.getElementById('monitor-tabs');
   const monitorTabsSlider = document.getElementById('monitor-tabs-slider');
@@ -179,7 +180,6 @@
     }, { passive: false });
   }
 
-  let quickCommands = /** @type {QuickCommand[]} */ ([]);
   let editingQuickCommandId = '';
   let frozenLog = false;
   let activeLogFilter = '';
@@ -211,8 +211,11 @@
    *             snapshotRequested: boolean;
    *             triggers: TriggerRule[];
    *             sequences: SequenceRow[];
+   *             quickCommands: QuickCommand[];
    *             sequenceRunning: boolean;
    *             sequenceLoop: boolean;
+   *             configDrawerOpen: boolean; advancedOpen: boolean; historyOpen: boolean;
+   *             qcManageOpen: boolean; panelsSeeded: boolean;
    *             terminal: { liveLine: string; buffer: string; caret: number; deviceLine: string | null } }} MonitorBucket
    */
   /** @type {Object<string, MonitorBucket>} */
@@ -249,6 +252,7 @@
 
   /**
    * @typedef {{ order: number; hex: boolean; data: string; delayMs: number; comment: string }} SequenceRow
+   * @typedef {{ id: string; label: string; value: string; hexSend?: boolean }} QuickCommand
    */
 
   /** 空白顺序发送行（默认延时 1000ms） */
@@ -283,8 +287,14 @@
       ui: null,
       triggers: [],
       sequences: [],
+      quickCommands: [],
       sequenceRunning: false,
       sequenceLoop: false,
+      configDrawerOpen: false,
+      advancedOpen: false,
+      historyOpen: false,
+      qcManageOpen: false,
+      panelsSeeded: false,
       connected: false,
       pendingSendAfterConnect: false,
       rxCount: 0,
@@ -360,6 +370,9 @@
     if (previousState.configDrawerOpen) {
       setConfigDrawerOpen(true);
     }
+    if (previousState.qcManageOpen && quickCommandEditor) {
+      quickCommandEditor.open = true;
+    }
     // 高级显示配置面板：仅恢复明确展开过的状态（首次安装/无状态时保持默认关闭）
     setAdvancedPanelOpen(previousState.advancedOpen === true);
     updateSendPlaceholder();
@@ -373,6 +386,7 @@
       logFilter: logSearchInput?.value || '',
       frozenLog,
       configDrawerOpen: !!configDrawer && !configDrawer.classList.contains('hidden'),
+      qcManageOpen: !!quickCommandEditor?.open,
       advancedOpen: !!displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden'),
     });
   }
@@ -736,6 +750,7 @@
     configDrawer.classList.toggle('hidden', !open);
     // aria-expanded 驱动 .config-toggle-icon 的 ▸/▾ 两态（纯 CSS）
     configToggleBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (activeMonitorId) { activeBucket().configDrawerOpen = open; }
   }
 
   /** 展开/收起高级显示配置面板（Encoding / 触发发送 / 顺序发送），展开时按当前监视器重建行 */
@@ -743,6 +758,7 @@
     if (!displayAdvancedPanel) { return; }
     displayAdvancedPanel.classList.toggle('hidden', !open);
     advancedDisplayBtn?.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (activeMonitorId) { activeBucket().advancedOpen = open; }
     const chevron = advancedDisplayBtn?.querySelector('.advanced-chevron');
     if (chevron) {
       chevron.classList.toggle('codicon-chevron-up', open);
@@ -1338,6 +1354,7 @@
   function setHistoryOpen(open) {
     historyDropdown?.classList.toggle('open', open);
     sendSection?.classList.toggle('history-open', open);
+    if (activeMonitorId) { activeBucket().historyOpen = open; }
   }
 
   function bindQuickCommandActions() {
@@ -1356,14 +1373,15 @@
         hexSend: !!quickCommandHexInput?.checked,
       };
 
-      const existingIndex = quickCommands.findIndex((item) => item.id === command.id);
+      const bucket = activeBucket();
+      const existingIndex = bucket.quickCommands.findIndex((item) => item.id === command.id);
       if (existingIndex !== -1) {
-        quickCommands.splice(existingIndex, 1, command);
+        bucket.quickCommands.splice(existingIndex, 1, command);
       } else {
-        quickCommands.unshift(command);
+        bucket.quickCommands.unshift(command);
       }
 
-      quickCommands = quickCommands.slice(0, 12);
+      bucket.quickCommands = bucket.quickCommands.slice(0, 12);
       persistQuickCommands();
       renderQuickCommands();
       resetQuickCommandForm();
@@ -1371,6 +1389,12 @@
 
     quickCommandResetBtn?.addEventListener('click', () => {
       resetQuickCommandForm();
+    });
+
+    // 管理快捷指令界面（<details>）开合按监视器入桶：toggle 对程序赋值同样触发，
+    // 切换恢复时写回同值无副作用
+    quickCommandEditor?.addEventListener('toggle', () => {
+      if (activeMonitorId) { activeBucket().qcManageOpen = quickCommandEditor.open; }
     });
   }
 
@@ -1743,7 +1767,8 @@
   }
 
   function persistQuickCommands() {
-    vscode.postMessage({ type: 'saveQuickCommands', commands: quickCommands });
+    if (!activeMonitorId) { return; }
+    vscode.postMessage({ type: 'saveQuickCommands', monitorId: activeMonitorId, commands: activeBucket().quickCommands });
   }
 
   function renderQuickCommands() {
@@ -1756,6 +1781,7 @@
       return;
     }
 
+    const quickCommands = activeBucket().quickCommands;
     quickCommandBar?.classList.toggle('hidden', quickCommands.length === 0);
     quickCommandList.innerHTML = '';
     if (quickCommands.length === 0) {
@@ -1784,7 +1810,7 @@
 
     quickCommandManageList.innerHTML = '';
 
-    quickCommands.forEach((command) => {
+    activeBucket().quickCommands.forEach((command) => {
       const row = document.createElement('div');
       row.className = 'quick-command-manage-item';
 
@@ -1808,7 +1834,8 @@
       deleteBtn.className = 'btn-secondary btn-compact';
       deleteBtn.textContent = t('qcDelete');
       deleteBtn.addEventListener('click', () => {
-        quickCommands = quickCommands.filter((item) => item.id !== command.id);
+        const bucket = activeBucket();
+        bucket.quickCommands = bucket.quickCommands.filter((item) => item.id !== command.id);
         persistQuickCommands();
         renderQuickCommands();
         if (editingQuickCommandId === command.id) {
@@ -2310,10 +2337,12 @@
       }
 
       case 'quickCommandsSync': {
-        // 另一视口增删改快捷指令后同步
-        if (Array.isArray(message.commands)) {
-          quickCommands = message.commands;
-          renderQuickCommands();
+        // 另一视口增删改快捷指令后同步（按监视器分桶）
+        if (Array.isArray(message.commands) && typeof message.monitorId === 'string' && message.monitorId) {
+          bucketFor(message.monitorId).quickCommands = message.commands;
+          if (message.monitorId === activeMonitorId) {
+            renderQuickCommands();
+          }
         }
         break;
       }
@@ -2485,9 +2514,10 @@
       }
 
       case 'activateMonitor': {
-        // 编辑器面板初始绑定的监视器（restoreState 后切换激活标签）
+        // 编辑器面板初始绑定的监视器（restoreState 后切换激活标签）；
+        // restore 使面板开合沿用本视口 webview 恢复的 DOM 状态（而非默认模版）
         if (typeof message.monitorId === 'string' && message.monitorId) {
-          switchMonitor(message.monitorId, { force: true });
+          switchMonitor(message.monitorId, { restore: true, force: true });
         }
         break;
       }
@@ -2560,6 +2590,7 @@
             bucket.sendHistory = Array.isArray(info.sendHistory) ? info.sendHistory : [];
             bucket.triggers = normalizeTriggers(info.triggers);
             bucket.sequences = normalizeSequences(info.sequences);
+            bucket.quickCommands = Array.isArray(info.quickCommands) ? info.quickCommands : [];
             if (info.connected) {
               bucket.connected = true;
               bucket.statusConnected = true;
@@ -2571,12 +2602,7 @@
           }
           applyMonitors(message.monitors, { restore: true });
         }
-        if (Array.isArray(message.quickCommands)) {
-          quickCommands = message.quickCommands;
-          renderQuickCommands();
-        } else {
-          renderQuickCommands();
-        }
+        renderQuickCommands();
         if (message.options && typeof message.options === 'object') {
           applyUiOptions(message.options);
         }
@@ -2654,6 +2680,28 @@
     // 周期发送定时器在宿主侧跨标签继续跑；勾选状态由宿主 periodicState 广播到所有视口
     activeMonitorId = id;
     const bucket = bucketFor(id);
+    // 面板展开状态按监视器分桶：
+    // - webview 重载恢复（restore）：以当前视口 DOM 为基准，沿用重载前的展开状态
+    // - 新建监视器或本会话未访问过的监视器：默认模版（全部收起），不继承当前展开状态
+    // - 已访问过的监视器：恢复该监视器自己的开合状态
+    if (!bucket.panelsSeeded) {
+      if (restore) {
+        bucket.configDrawerOpen = !!configDrawer && !configDrawer.classList.contains('hidden');
+        bucket.advancedOpen = !!displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden');
+        bucket.historyOpen = !!historyDropdown && historyDropdown.classList.contains('open');
+        bucket.qcManageOpen = !!quickCommandEditor?.open;
+      } else {
+        bucket.configDrawerOpen = false;
+        bucket.advancedOpen = false;
+        bucket.historyOpen = false;
+        bucket.qcManageOpen = false;
+      }
+      bucket.panelsSeeded = true;
+    }
+    setConfigDrawerOpen(bucket.configDrawerOpen);
+    setAdvancedPanelOpen(bucket.advancedOpen);
+    setHistoryOpen(bucket.historyOpen);
+    if (quickCommandEditor) { quickCommandEditor.open = bucket.qcManageOpen; }
     // 首次恢复时不覆盖 restoreWebviewState 恢复的发送框内容（桶草稿为空则保持现状）
     if (sendInput && (bucket.sendDraft || !restore)) {
       sendInput.value = bucket.sendDraft || '';
@@ -2667,6 +2715,9 @@
     // 周期发送定时器在宿主侧跨标签继续跑；勾选/数值按桶内 periodic 状态恢复
     if (optPeriodicSend) { optPeriodicSend.checked = bucket.periodic.enabled; }
     if (periodicIntervalInput) { periodicIntervalInput.value = String(bucket.periodic.intervalMs || 1000); }
+    // 快捷指令按监视器分桶：切换后重渲染；编辑表单属于旧监视器，重置避免跨桶误编辑
+    renderQuickCommands();
+    resetQuickCommandForm();
     if (statusDot) {
       statusDot.className = bucket.connected
         ? 'status-indicator status-connected'

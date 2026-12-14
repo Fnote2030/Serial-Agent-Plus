@@ -212,3 +212,61 @@ describe('SerialManager idle-gap line wrap (rxIdleWrapMs)', () => {
     expect(manager.getLogBuffer()[0]).toMatch(/10 20$/);
   });
 });
+
+describe('SerialManager raw-byte hex ring buffer (getHexBuffer)', () => {
+  let manager: SerialManager;
+
+  beforeEach(() => {
+    manager = new SerialManager();
+    manager.setCallbacks({
+      onLog: () => {},
+      onStatus: () => {},
+      onError: () => {},
+    });
+  });
+
+  afterEach(() => {
+    (manager as any)._clearRxPartialFlush();
+    (manager as any)._clearRxWrap();
+    vi.useRealTimers();
+  });
+
+  it('captures every RX chunk as a hex text block, preserving chunk boundaries', () => {
+    (manager as any)._processReceivedData(Buffer.from('ok\r\n'));
+    (manager as any)._processReceivedData(Buffer.from([0x00, 0xff]));
+
+    expect(manager.getHexBuffer()).toEqual(['6F 6B 0D 0A', '00 FF']);
+  });
+
+  it('works in text display mode (independent of decode log)', () => {
+    manager.updateSettings({ hexMode: false, showTimestamp: false });
+    (manager as any)._processReceivedData(Buffer.from([0x01, 0x02]));
+
+    expect(manager.getHexBuffer()).toEqual(['01 02']);
+    // 解码路径照常工作：无换行数据留在部分行缓冲（不影响 hex 缓冲）
+    expect(manager.getLogBuffer()).toEqual([]);
+  });
+
+  it('drops the oldest blocks once the byte budget is exceeded', () => {
+    // logBufferKB=1 → 预算 1024 字节；每块 1024 字节数据约 2.7KB hex 文本
+    manager.updateSettings({ logBufferKB: 1 });
+    for (let i = 0; i < 3; i++) {
+      (manager as any)._processReceivedData(Buffer.alloc(1024, i + 1));
+    }
+
+    const buffer = manager.getHexBuffer();
+    expect(buffer.length).toBeLessThan(3);
+    // 最旧块已被淘汰（首块 0x01 开头不再存在）
+    expect(buffer.some((block) => block.startsWith('01 '))).toBe(false);
+    // 最新块完整保留
+    expect(buffer[buffer.length - 1].endsWith('03')).toBe(true);
+  });
+
+  it('is cleared together with clearLog', () => {
+    (manager as any)._processReceivedData(Buffer.from([0x11]));
+    expect(manager.getHexBuffer()).toHaveLength(1);
+
+    manager.clearLog();
+    expect(manager.getHexBuffer()).toEqual([]);
+  });
+});

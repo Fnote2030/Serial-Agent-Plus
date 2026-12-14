@@ -12,8 +12,8 @@ Serial Agent Plus is an AI-powered embedded serial debugging platform. It chains
 - [Requirements](#requirements)
 - [Quick Start In Three Steps](#quick-start-in-three-steps)
 - [How The Chain Works](#how-the-chain-works)
-- [Three Deliverables](#three-deliverables)
-- [Why Three Deliverables And One Repo](#why-three-deliverables-and-one-repo)
+- [Two Deliverables](#two-deliverables)
+- [Why Two Deliverables And One Repo](#why-two-deliverables-and-one-repo)
 - [Repository Structure](#repository-structure)
 - [Development Commands](#development-commands)
 - [FAQ](#faq)
@@ -68,30 +68,78 @@ See the extension docs for the VSIX and build-from-source steps:
 
 ### Step 2: Configure the MCP server
 
-Let the agent configure itself — send it this prompt:
+**The extension generates the MCP config automatically**: on first activation it writes
+the `serialagent-plus` entry into the user-level `mcp.json` (an existing old-shaped entry
+is migrated once to the form below; afterwards it stays idempotent and never touches
+other entries). Usually no manual step is needed — install the extension, open VS Code,
+and the AI client discovers `serialagent-plus` right away.
+
+If manual configuration is required (for example the entry did not appear, the client
+does not support the user-level `mcp.json`, or you use another client), **stdio is the
+recommended configuration** — it is fully static (no port/token/paths) and survives
+Settings Sync across machines without conflicts:
+
+> [!WARNING]
+> **Multiple windows**: the stdio entry re-reads the discovery file on every tool call
+> and always reaches the Bridge of the **most recently started VS Code window**. With a
+> single window this is invisible; with several windows open, chat MCP tools operate on
+> the last-started window's monitors — even when you ask from a different window. To
+> control a specific window, use the HTTP setup against that window (see
+> "Alternative: HTTP" and "Multiple windows" below).
+
+Send this prompt to the AI:
 
 ```text
-Please configure an MCP server for me. The display name is serialagent-plus-mcp and the full JSON is:
+Please configure an MCP server for me. The display name is serialagent-plus, type stdio,
+with this exact JSON:
 {
+  "command": "node",
   "args": [
-    "-y",
-    "@fnote2030/serialagent-plus-mcp"
+    "-e",
+    "const fs = require('fs');\nconst path = require('path');\nconst home = require('os').homedir();\n// 扩展根候选：稳定版 / Insiders / VSCodium（静态探测，跨设备一致）\nconst roots = ['.vscode', '.vscode-insiders', '.vscode-oss'].map((d) => path.join(home, d, 'extensions'));\nconst re = new RegExp('^fnote2030.serialagent-plus-(\\\\d+)\\\\.(\\\\d+)\\\\.(\\\\d+)$');\nlet candidates = [];\nfor (const extRoot of roots) {\n  let dirs = [];\n  try { dirs = fs.readdirSync(extRoot); } catch (err) {}\n  for (const d of dirs) {\n    const m = re.exec(d);\n    if (m) { candidates.push({ extRoot, dir: d, v: [Number(m[1]), Number(m[2]), Number(m[3])] }); }\n  }\n}\n// 语义化版本数值排序（字典序会把 1.0.10 排在 1.0.9 之前，选错旧版本）\ncandidates.sort((a, b) => {\n  for (let i = 0; i < 3; i++) {\n    const diff = a.v[i] - b.v[i];\n    if (diff) { return diff; }\n  }\n  return 0;\n});\nif (candidates.length === 0) {\n  console.error('[Serial Agent Plus] Extension not found under ' + roots.join(' ; ') + '. Install the extension or open VS Code once.');\n  process.exit(1);\n}\nconst latest = candidates[candidates.length - 1];\ntry {\n  require(path.join(latest.extRoot, latest.dir, 'dist', 'mcp-server.js'));\n} catch (err) {\n  console.error('[Serial Agent Plus] MCP server failed to start: ' + (err && err.message ? err.message : err));\n  process.exit(1);\n}"
   ],
-  "command": "npx",
-  "startup_timeout_sec": 15,
-  "type": "stdio"
+  "startup_timeout_sec": 15
 }
 ```
 
 Notes:
 
-- This is `Serial Agent Plus MCP`; the npm package is `@fnote2030/serialagent-plus-mcp`
-- It needs the `Serial Agent Plus` extension and its local Bridge: start the extension first, and MCP reads the discovery file `~/.serialagent-plus/bridge.json` for port and token
-- The token changes every time the Bridge restarts; MCP re-reads the file before each call, so nothing needs manual maintenance
+- The MCP service ships inside the extension (`dist/mcp-server.js`); no npm package needed
+- This config is **100% static**: no port, no token, no absolute paths. When several
+  machines share one account, Settings Sync copies identical values — zero conflicts
+- Port and token are read from the local discovery file `~/.serialagent-plus/bridge.json`
+  by the stdio process on every call (local Bridge, local token — devices stay isolated).
+  When the Bridge is not running the process reports it; opening VS Code restores it
 
-MCP docs:
+**Alternative: HTTP** (requires a Streamable HTTP client, e.g. VS Code Copilot):
 
-- [packages/serialagent-plus-mcp/README_EN.md](packages/serialagent-plus-mcp/README_EN.md)
+```text
+Please configure an MCP server for me. The display name is serialagent-plus and the type is HTTP.
+Steps:
+1. Read ~/.serialagent-plus/bridge.json (JSON) and take the port and token fields
+2. Configure the MCP: url is http://127.0.0.1:<port>/mcp, header Authorization is Bearer <token>
+3. If the connection fails, remind me to open VS Code first (the Bridge runs while the extension is active)
+```
+
+- The Bridge port and token rotate on every start, so the HTTP config must follow
+  (stdio has no such problem — prefer it). Two optional settings can change this:
+  `serialagent-plus.bridgeTokenLifetime` = `vscode-session` / `persistent` keeps the
+  token stable within the window / across restarts, and `serialagent-plus.bridgePort`
+  pins the port (not recommended with multiple VS Code windows — conflicting windows
+  fall back to a random port)
+
+**Multiple windows** (when several VS Code windows are open):
+
+- Each window's extension host runs its own Bridge (independent random port/token)
+- **The stdio entry always reaches the most recently started Bridge** (the discovery
+  file is last-writer-wins). Invisible with one window; with several, chat MCP tools
+  operate on the last-started window's monitors
+- To control a specific window: use the HTTP setup against that window — copy its
+  port and token from that window's `Serial Agent Plus Bridge` output channel
+- The monitor list is shared across windows (persisted per profile): additions,
+  deletions, and renames from one window sync to the others when they gain focus;
+  concurrent edits merge per monitor id, so one window never overwrites another's
+  changes wholesale
 
 ### Step 3: Feed the skill to your AI
 
@@ -110,9 +158,8 @@ With all three in place you have a reusable local debugging chain. Many tasks on
 
 ```text
 AI IDE / Agent Client
-    -> Serial Agent Plus MCP
-    -> Local Bridge
-    -> Serial Agent Plus VS Code Extension
+    -> MCP tools (stdio launcher or /mcp HTTP endpoint — identical tool sets)
+    -> Serial Agent Plus VS Code Extension (Bridge and MCP in one process)
     -> Serial Device
 ```
 
@@ -120,17 +167,25 @@ AI is not just "reading the docs" — it takes part through MCP tools:
 
 - read serial status
 - watch RX logs
+- read raw received bytes (`read_serial_hex`, independent of the decoded log)
 - send TX commands
 - draw conclusions from evidence
 
-## Three Deliverables
+**Port and token dynamics**: the Bridge port is random on every start (multi-window
+safe) and the token rotates too — both are written to `~/.serialagent-plus/bridge.json`.
+The stdio launcher re-reads that file on every tool call, so these changes are
+transparent to clients; the HTTP configuration must follow the discovery file (or opt
+out via settings: `serialagent-plus.bridgeTokenLifetime` = `vscode-session`/`persistent`
+keeps the token stable within the window/across restarts, and `serialagent-plus.bridgePort`
+pins the port — not recommended with multiple windows).
 
-All three artifacts ship from one source repository with a shared version, **1.0.0**:
+## Two Deliverables
+
+Two artifacts ship from one source repository with a shared version, **1.0.0**:
 
 | Deliverable | Package / ID | Artifact |
 | --- | --- | --- |
-| VS Code extension | `Fnote2030.serialagent-plus` | `serialagent-plus-<version>.vsix` |
-| MCP server | `@fnote2030/serialagent-plus-mcp` | npm package, runs via `npx` |
+| VS Code extension (with the MCP service) | `Fnote2030.serialagent-plus` | `serialagent-plus-<version>.vsix` |
 | Skill | `serialagent-plus-skill` (`private` package in this repo) | `SKILL.md` plus prompt assets |
 
 ### 1. Serial Agent Plus
@@ -141,6 +196,7 @@ The VS Code extension is the primary product. It owns:
 - local serial state
 - buffered logs
 - Bridge server lifecycle
+- the MCP service (`/mcp` endpoint, Streamable HTTP)
 
 Source:
 
@@ -150,20 +206,7 @@ Docs:
 
 - [packages/serialagent-plus/README_EN.md](packages/serialagent-plus/README_EN.md)
 
-### 2. Serial Agent Plus MCP
-
-The MCP package exposes Serial Agent Plus capabilities to AI clients over stdio. It
-depends on the local Bridge started by the extension.
-
-Source:
-
-- [packages/serialagent-plus-mcp](packages/serialagent-plus-mcp)
-
-Docs:
-
-- [packages/serialagent-plus-mcp/README_EN.md](packages/serialagent-plus-mcp/README_EN.md)
-
-### 3. Serial Agent Plus Skill
+### 2. Serial Agent Plus Skill
 
 The skill is the workflow layer. It helps agents decide whether a task is
 read-only or open-loop serial work, then
@@ -178,7 +221,16 @@ Docs:
 
 - [packages/serialagent-plus-skill/README_EN.md](packages/serialagent-plus-skill/README_EN.md)
 
-## Why Three Deliverables And One Repo
+### MCP tool definition source (no longer published separately)
+
+The single source of truth for the MCP tool definitions lives in
+[packages/serialagent-plus-mcp](packages/serialagent-plus-mcp); the extension's
+`/mcp` endpoint and the legacy stdio entry share it, keeping tool lists and
+schemas identical. The npm package `@fnote2030/serialagent-plus-mcp` is frozen
+(new tools such as `read_serial_hex` exist only in the extension's `/mcp`), so
+use the HTTP configuration above.
+
+## Why Two Deliverables And One Repo
 
 Serial Agent Plus serves three usage modes:
 
@@ -186,20 +238,22 @@ Serial Agent Plus serves three usage modes:
 - AI agents calling serial capabilities through MCP
 - teams or agents reusing one debugging workflow through the skill
 
-It is not split into three repositories because:
+With MCP merged into the extension process, the deliverables converge to the
+extension and the skill; it is not split into separate repositories because:
 
-- the extension and the MCP server are still strongly coupled at runtime
+- the MCP tool definitions are strongly coupled with the extension's Bridge
+  (they call into the same process)
 - the skill is a workflow layer, not an independent runtime
-- one repository keeps versions, READMEs, issues and architecture docs in sync
+- one repository keeps versions, READMEs and architecture docs in sync
 
 ## Repository Structure
 
 ```text
 packages/
-  serialagent-plus/          # VS Code extension (serial UI, Bridge runtime)
-  serialagent-plus-mcp/      # MCP server (stdio -> Bridge HTTP)
+  serialagent-plus/          # VS Code extension (serial UI, Bridge + MCP runtime)
+  serialagent-plus-mcp/      # MCP tool definition source (shared by /mcp and legacy stdio)
   serialagent-plus-skill/    # skill workflow and prompt assets
-tests/                       # Vitest suites (11 files / 152 cases)
+tests/                       # Vitest suites
 tsconfig.base.json           # shared TypeScript options
 tsconfig.bridge.json         # config for the standalone Bridge test scripts
 vitest.config.ts

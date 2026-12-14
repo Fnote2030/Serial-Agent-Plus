@@ -219,6 +219,11 @@ export class MockSerialManager implements ISerialManager {
 
   getLogBuffer(): string[] { return [...this._logBuffer]; }
 
+  getHexBuffer(): string[] {
+    // Mock 无独立原始字节缓冲：hex 读取路由测试返回空（行为测试在 serial-manager.test.ts）
+    return [];
+  }
+
   clearLog(): void {
     this._logBuffer = [];
   }
