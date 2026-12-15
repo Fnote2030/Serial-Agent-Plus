@@ -2053,10 +2053,14 @@
     const bucket = bucketFor(monitorId || activeMonitorId);
     bucket.logEntries.push({ text, kind });
     bucket.logEntriesBytes += utf8ByteLength(text);
-    // 总字节数上限（Buffer KB 配置），从最旧端丢弃（至少保留最新一条）
+    // 总字节数上限（Buffer KB 配置），从最旧端丢弃（至少保留最新一条）。
+    // 累计淘汰数供增量渲染对齐 DOM 头部：淘汰数与新增数交织时，
+    // "consumed - length" 的净差无法还原真实淘汰量（会把新行吞掉不渲染）
+    bucket.evictedCount = (bucket.evictedCount || 0);
     while (bucket.logEntries.length > 1 && bucket.logEntriesBytes > logRenderBytesLimit()) {
       bucket.logEntriesBytes -= utf8ByteLength(bucket.logEntries[0].text);
       bucket.logEntries.shift();
+      bucket.evictedCount += 1;
     }
     scheduleRender(); // 增量渲染（冻结/选中时内部跳过，数据静默累积）
   }
@@ -2122,27 +2126,33 @@
       renderLogArea(true); // 桶切换 / 过滤 / 结构异常：退回全量（受 RENDER_CAP 保护）
       return;
     }
-    // 字节上限淘汰最旧条目：按差量裁掉头部节点，无需全量重建
-    const evicted = domRenderState.consumed - entries.length;
+    // 字节上限淘汰最旧条目：按累计淘汰数对齐 DOM 头部。
+    // domRenderState.consumed 是"已渲染条目的桶内绝对下标（含已淘汰）"：
+    // 淘汰只移动下标不改变数量语义；新增行始终位于 consumed 之后，
+    // 按桶的累计淘汰计数裁头即可，避免"新增+淘汰同帧"时把新行吞掉
+    const evicted = domRenderState.evictedBase - (bucket.evictedCount || 0);
     if (evicted > 0) {
       let toRemove = Math.min(evicted, logEntriesContainer.children.length);
       while (toRemove-- > 0) {
         logEntriesContainer.removeChild(logEntriesContainer.firstChild);
       }
-      domRenderState.consumed = entries.length;
+      domRenderState.evictedBase = bucket.evictedCount || 0;
     }
-    if (domRenderState.consumed < entries.length) {
+    if (domRenderState.consumed < entries.length + (bucket.evictedCount || 0)) {
       const cap = renderLineCap();
-      const start = cap === Infinity ? domRenderState.consumed : Math.max(domRenderState.consumed, entries.length - cap);
+      // consumed 与桶下标对齐：第 i 条（绝对）在 entries[i - evictedCount]
+      const newCount = entries.length + (bucket.evictedCount || 0);
+      const start = cap === Infinity ? domRenderState.consumed : Math.max(domRenderState.consumed, newCount - cap);
       const fragment = document.createDocumentFragment();
-      for (let i = start; i < entries.length; i++) {
+      for (let i = start; i < newCount; i++) {
+        const entry = entries[i - (bucket.evictedCount || 0)];
         const line = document.createElement('div');
-        line.className = entries[i].kind === 'echo' ? 'log-line log-echo' : 'log-line';
-        line.textContent = entries[i].text;
+        line.className = entry.kind === 'echo' ? 'log-line log-echo' : 'log-line';
+        line.textContent = entry.text;
         fragment.appendChild(line);
       }
       logEntriesContainer.appendChild(fragment);
-      domRenderState.consumed = entries.length;
+      domRenderState.consumed = newCount;
     }
     // 渲染上限裁头
     const cap = renderLineCap();
@@ -2209,7 +2219,9 @@
 
     domRenderState = {
       bucketId: activeMonitorId,
-      consumed: activeBucket().logEntries.length,
+      // consumed = 已渲染的桶内绝对下标（含已淘汰条目）；evictedBase = 重建时的累计淘汰数
+      consumed: activeBucket().logEntries.length + (activeBucket().evictedCount || 0),
+      evictedBase: activeBucket().evictedCount || 0,
       filter: activeLogFilter,
     };
     updateEmptyState();
