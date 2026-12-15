@@ -54,7 +54,7 @@ export const DEFAULT_CONFIG: SerialConfig = {
   stopBits: 1,
   flowControl: 'none',
   lineEnding: 'none',
-  showTimestamp: false,
+  showTimestamp: true,
   hexMode: false,
   encoding: 'utf8',
   rxIdleWrapMs: 20,

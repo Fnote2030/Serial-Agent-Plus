@@ -460,14 +460,14 @@ export function registerTools(
 
   targetServer.tool(
     'get_monitor_config',
-    'Read-only. Returns the serial/display config of a monitor (port, baud, dataBits, parity, stopBits, flowControl, lineEnding, encoding, hexMode, rxIdleWrapMs, logBufferKB).',
+    'Read-only. Returns the serial/display config of a monitor (port, baud, dataBits, parity, stopBits, flowControl, lineEnding, encoding, hexMode, rxIdleWrapMs; logBufferKB is the global setting value, identical across monitors).',
     { monitor: z.string().describe('Monitor: index or unique name') },
     async ({ monitor }) => requester('GET', `/api/monitors/${encodeURIComponent(monitor)}/config`),
   );
 
   targetServer.tool(
     'update_monitor_config',
-    'Local state change. Updates display-level config of a monitor (lineEnding, encoding, hexMode, showTimestamp, rxIdleWrapMs, flowControl, logBufferKB). Connection parameters (port/baud/...) are set at connect time, not here.',
+    'Local state change. Updates display-level config of a monitor (lineEnding, encoding, hexMode, showTimestamp, rxIdleWrapMs, flowControl). logBufferKB is a GLOBAL setting: it applies to all monitors at once (equivalent to changing the serialagent-plus.logBufferKB setting), not just the addressed monitor. Connection parameters (port/baud/...) are set at connect time, not here.',
     {
       monitor: z.string().describe('Monitor: index or unique name'),
       lineEnding: z.enum(['lf', 'crlf', 'cr', 'none']).optional().describe('Default send line ending'),
@@ -476,7 +476,7 @@ export function registerTools(
       showTimestamp: z.boolean().optional().describe('Timestamp prefix on committed log lines'),
       rxIdleWrapMs: z.number().optional().describe('HEX idle-gap wrap threshold in ms (min 1)'),
       flowControl: z.enum(['none', 'rtscts', 'xon', 'xoff']).optional().describe('Flow control'),
-      logBufferKB: z.number().optional().describe('Log buffer cap in KB (max 10240), shared by log view and Save/MCP readback'),
+      logBufferKB: z.number().optional().describe('Log buffer cap in KB (1..10240) — GLOBAL: applies to all monitors, like changing the serialagent-plus.logBufferKB setting'),
     },
     async ({ monitor, ...rest }) => {
       const body: Record<string, unknown> = {};

@@ -93,8 +93,7 @@ Hi，请帮我配置一个 MCP。MCP 的显示名称是 serialagent-plus，类�
   "args": [
     "-e",
     "const fs = require('fs');\nconst path = require('path');\nconst home = require('os').homedir();\n// 扩展根候选：稳定版 / Insiders / VSCodium（静态探测，跨设备一致）\nconst roots = ['.vscode', '.vscode-insiders', '.vscode-oss'].map((d) => path.join(home, d, 'extensions'));\nconst re = new RegExp('^fnote2030.serialagent-plus-(\\\\d+)\\\\.(\\\\d+)\\\\.(\\\\d+)$');\nlet candidates = [];\nfor (const extRoot of roots) {\n  let dirs = [];\n  try { dirs = fs.readdirSync(extRoot); } catch (err) {}\n  for (const d of dirs) {\n    const m = re.exec(d);\n    if (m) { candidates.push({ extRoot, dir: d, v: [Number(m[1]), Number(m[2]), Number(m[3])] }); }\n  }\n}\n// 语义化版本数值排序（字典序会把 1.0.10 排在 1.0.9 之前，选错旧版本）\ncandidates.sort((a, b) => {\n  for (let i = 0; i < 3; i++) {\n    const diff = a.v[i] - b.v[i];\n    if (diff) { return diff; }\n  }\n  return 0;\n});\nif (candidates.length === 0) {\n  console.error('[Serial Agent Plus] Extension not found under ' + roots.join(' ; ') + '. Install the extension or open VS Code once.');\n  process.exit(1);\n}\nconst latest = candidates[candidates.length - 1];\ntry {\n  require(path.join(latest.extRoot, latest.dir, 'dist', 'mcp-server.js'));\n} catch (err) {\n  console.error('[Serial Agent Plus] MCP server failed to start: ' + (err && err.message ? err.message : err));\n  process.exit(1);\n}"
-  ],
-  "startup_timeout_sec": 15
+      ]
 }
 ```
 

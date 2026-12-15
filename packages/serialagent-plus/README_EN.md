@@ -62,7 +62,7 @@ If your goal is "AI participates in the real debugging loop", you need the next 
 
 - Tab bar manages monitors: `+` on the Serial Monitor header row to add (disabled at 10), per-tab `×` to delete (silently disconnects; hidden when only one remains), double-click a tab to rename (uniqueness enforced); the header row shows `index=name` like the tabs (the index is fixed) and double-clicking it renames too — the new name syncs to tabs, header rows and editor panel titles
 - Index and default title are both smallest-free allocated (shown as `1=Serial Monitor1`); renaming keeps the index prefix and the index never changes
-- Each monitor owns its serial config, log buffer, send history, terminal session, quick commands, trigger rules, and sequence rows, plus per-monitor panel open states (config drawer / advanced panel / history dropdown); legacy global quick commands migrate into the first monitor automatically. A port already opened by another monitor is rejected with the owner named. Monitor definitions are shared across windows: additions/deletions/renames sync to other windows on focus, and concurrent edits merge per monitor (deletions propagate via tombstones) instead of overwriting each other wholesale
+- Each monitor owns its serial config, log buffer, send history, terminal session, trigger rules, and sequence rows, plus per-monitor panel open states (config drawer / advanced panel / history dropdown); legacy global quick commands migrate into the first monitor automatically. Quick commands are **shared** across all monitors by default (the `serialagent-plus.quickCommandsScope` setting switches to per-monitor maintenance; existing commands are carried over on switch). A port already opened by another monitor is rejected with the owner named. Monitor definitions are shared across windows: additions/deletions/renames sync to other windows on focus, and concurrent edits merge per monitor (deletions propagate via tombstones) instead of overwriting each other wholesale
 - Connection settings (port / baud rate / frame / flow control) persist per monitor: after a reload the port dropdown still points at the device used last time; if that device is gone the port is cleared with a `[WARN]` log line (baud and other preferences stay, so you only pick the new device). Auto-connecting on startup is controlled by `serialagent-plus.autoConnectOnStartup` (off by default)
 - The sidebar tabs and editor-area panels are two viewports of the same monitors: log/terminal snapshots, send draft/history, display/send/view options, serial config form, quick commands and `Cycle` state all sync in real time; the periodic timer runs once in the extension host, so two open viewports still send only once per tick
 - The circuit-board icon (`Serial Monitor`) on the editor tab bar opens a dropdown right below the button listing every monitor by index (`Monitor 1`…); picking one opens it in the editor area. The trailing `Select Serial Monitor...` entry lists monitors with their names and connection state (contributed menu labels are static in VS Code, so they cannot follow renames or connection changes — the detailed view lives there). Inside the sidebar the monitor title-row button opens the current monitor directly (hidden inside editor-area panels); placement follows `serialagent-plus.monitorOpenTarget` (`active` current group / `beside` new group to the right)
@@ -71,7 +71,7 @@ If your goal is "AI participates in the real debugging loop", you need the next 
 
 - Connect to and disconnect from serial devices directly inside VS Code: the monitor status bar's `Open` / `Close` button toggles the connection, and the `Config` drawer holds port, baud rate, parity, data bits, stop bits and flow control (collapsed by default; the baud field offers presets such as 4800 / 9600 / 256000 / 921600)
 - Inspect RX logs and send TX commands in the same view; the log toolbar provides search filtering, `Freeze`, `Copy`, `Save` and one-click clear, while the monitor status bar shows live RX/TX byte counters
-- Display options: `Time` per-line timestamps, `HEX Recv` hex receive view, `Echo` echo of sent data, `Auto Scroll` follow the newest line, `Wrap` hex idle-gap threshold, and `Encoding` switching (`UTF-8` / `GBK`, handy for firmware printing Chinese)
+- Display options: `Time` per-line timestamps (on by default for new monitors), `HEX Recv` hex receive view, `Echo` echo of sent data, `Auto Scroll` follow the newest line, `Wrap` hex idle-gap threshold, and `Encoding` switching (`UTF-8` / `GBK`, handy for firmware printing Chinese)
 - The send area supports `Hex` sending, an `End` line ending (None/LF/CRLF/CR), a send-history dropdown (pick to reuse, delete a single entry) and `Cycle` periodic sending (configurable ms interval, off by default; the timer runs once in the extension host and is shared by all viewports)
 - Echo lines are `[time] TX>> data` (timestamp first, identical for manual send, quick commands and `Cycle`); HEX sends are labelled `[time] TX HEX>> 11 22 33` (bytes normalised to uppercase two-character groups) and are hidden when `Echo` is off. MCP sends echo as `MCP TX>> …` / `MCP TX HEX>> …`
 - HEX display idle-gap wrap: a hex line is committed once the inter-byte gap exceeds the `Wrap` option (default 20ms, minimum 1ms) instead of breaking per serial chunk; text display still wraps on CR/LF only — data without CR/LF (prompt/echo) stays on the live line
@@ -263,8 +263,7 @@ The most common MCP configuration looks like this:
 {
   "type": "stdio",
   "command": "npx",
-  "args": ["-y", "@fnote2030/serialagent-plus-mcp"],
-  "startup_timeout_sec": 15
+  "args": ["-y", "@fnote2030/serialagent-plus-mcp"]
 }
 ```
 
@@ -358,7 +357,8 @@ They are simply two viewports of the same monitor: log and terminal state, send 
 | `serialagent-plus.portAutoRefresh` | `true` | Refresh the port list automatically while the panel is visible |
 | `serialagent-plus.portRefreshIntervalMs` | `3000` | Polling interval for auto refresh (1000–30000 ms) |
 | `serialagent-plus.portRefreshMetadataIntervalMs` | `30000` | How often friendly port names refresh on Windows (≥5000 ms) |
-| `serialagent-plus.logBufferKB` | `1024` | Log buffer cap in KB (max 10240), shared by the log view and Save/MCP readback |
+| `serialagent-plus.logBufferKB` | `1024` | Log buffer cap in KB (max 10240), shared by the log view and Save/MCP readback. Global setting: passing `logBufferKB` to the MCP `update_monitor_config` tool changes this global value (applies to all monitors), it is not persisted per monitor |
+| `serialagent-plus.quickCommandsScope` | `shared` | Quick-command maintenance mode: `shared` keeps one list for all monitors (edits anywhere apply everywhere); `per-monitor` keeps a list per monitor. Existing commands are carried over when you switch |
 | `serialagent-plus.monitorOpenTarget` | `active` | Where a monitor opens in the editor area: `active` current group / `beside` new group to the right |
 | `serialagent-plus.collapseConfigOnConnect` | `false` | Collapse the Config drawer automatically when a monitor goes from disconnected to connected; off by default so opening a port never changes your layout |
 | `serialagent-plus.autoConnectOnStartup` | `false` | On startup, reconnect every monitor to the port it used last time; monitors whose device is gone stay disconnected and their port is cleared. Off by default |

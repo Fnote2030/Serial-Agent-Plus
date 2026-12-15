@@ -36,6 +36,9 @@ export interface BridgeHost {
   deleteMonitor(id: string): void;
   renameMonitor(id: string, name: string): { id: string; index: number; name: string };
   updateMonitorConfig(id: string, partial: Partial<SerialConfig>): SerialConfig;
+  /** 全局日志缓冲上限（logBufferKB 是全局设置而非按监视器配置）：持久化到工作区设置
+   * （与 MCP 修改完全等效）并应用到所有监视器 */
+  setGlobalLogBufferKB(kb: number): Promise<void>;
   connect(id: string, config: SerialConfig): Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -990,19 +993,37 @@ export class BridgeServer {
     const rt = this._resolveMonitor(res, ref);
     if (!rt) { return; }
     const body = await this._readBody(req);
-    const allowed: Array<keyof SerialConfig> = ['lineEnding', 'showTimestamp', 'hexMode', 'encoding', 'rxIdleWrapMs', 'logBufferKB', 'flowControl'];
+    // logBufferKB 不在按监视器字段内：它是全局设置（等同修改 serialagent-plus.logBufferKB），
+    // 作用于所有监视器 + webview，不写入该监视器的持久化配置
+    const allowed: Array<keyof SerialConfig> = ['lineEnding', 'showTimestamp', 'hexMode', 'encoding', 'rxIdleWrapMs', 'flowControl'];
     const partial: Partial<SerialConfig> = {};
     for (const key of allowed) {
       if (body[key] !== undefined) {
         (partial as Record<string, unknown>)[key] = body[key];
       }
     }
-    if (Object.keys(partial).length === 0) {
-      this._jsonError(res, 400, 'INVALID_ARGUMENT', `No updatable fields; allowed: ${allowed.join(', ')}`);
+    const globalKbRaw: unknown = body['logBufferKB'];
+    let globalKb: number | undefined;
+    if (globalKbRaw !== undefined) {
+      if (typeof globalKbRaw !== 'number' || !Number.isFinite(globalKbRaw)) {
+        this._jsonError(res, 400, 'INVALID_ARGUMENT', 'Invalid logBufferKB: must be a number (KB, 1..10240)', { field: 'logBufferKB' });
+        return;
+      }
+      globalKb = globalKbRaw;
+    }
+    if (Object.keys(partial).length === 0 && globalKb === undefined) {
+      this._jsonError(res, 400, 'INVALID_ARGUMENT', `No updatable fields; allowed: ${[...allowed, 'logBufferKB (global)'].join(', ')}`);
       return;
     }
-    rt.manager.updateSettings(partial);
-    const config = this._host.updateMonitorConfig(rt.meta.id, partial);
-    this._json(res, 200, { success: true, monitor: `${rt.meta.index}=${rt.meta.name}`, config });
+    if (Object.keys(partial).length > 0) {
+      rt.manager.updateSettings(partial);
+      this._host.updateMonitorConfig(rt.meta.id, partial);
+    }
+    if (globalKb !== undefined) {
+      // 持久化到工作区设置（与手改 serialagent-plus.logBufferKB 完全等效），
+      // 下次打开面板不会按工作区旧值重置
+      void this._host.setGlobalLogBufferKB(globalKb);
+    }
+    this._json(res, 200, { success: true, monitor: `${rt.meta.index}=${rt.meta.name}`, config: rt.manager.config });
   }
 }

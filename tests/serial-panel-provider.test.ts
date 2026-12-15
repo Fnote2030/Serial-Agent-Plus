@@ -62,6 +62,11 @@ function createProvider(hostOverrides: Record<string, unknown> = {}, stateOverri
     list: () => [],
     runtime: () => undefined,
     periodicState: () => ({ enabled: false, intervalMs: 1000 }),
+    updateLogBufferKB: vi.fn(),
+  setGlobalLogBufferKB: vi.fn(() => Promise.resolve()),
+    getSharedQuickCommands: vi.fn(() => []),
+    setSharedQuickCommands: vi.fn((commands: unknown[]) => commands),
+    setQuickCommands: vi.fn((id: string, commands: unknown[]) => commands),
     registry: {},
     ...hostOverrides,
   };
@@ -511,6 +516,117 @@ describe('SerialPanelProvider cross-view sync', () => {
       (vscode.window as any).createWebviewPanel = originalCreate;
       delete (vscode.window as any).tabGroups;
     }
+  });
+});
+
+describe('SerialPanelProvider quick commands scope (shared / per-monitor)', () => {
+  const monitorInfo = {
+    id: 'm1',
+    index: 1,
+    name: 'Serial Monitor1',
+    connected: false,
+    port: '',
+    baudRate: 115200,
+    parity: 'none',
+  };
+
+  function createQcProvider(overrides: Record<string, unknown> = {}) {
+    const sharedStore = new Map<string, unknown>();
+    const setShared = vi.fn((commands: unknown[]) => {
+      sharedStore.set('shared', commands);
+      return commands;
+    });
+    const getShared = vi.fn(() => sharedStore.get('shared') ?? []);
+    const setQuickCommands = vi.fn((id: string, commands: unknown[]) => {
+      sharedStore.set(`per:${id}`, commands);
+      return commands;
+    });
+    const provider = createProvider({
+      list: () => [monitorInfo],
+      registry: { get: () => undefined },
+      getSharedQuickCommands: getShared,
+      setSharedQuickCommands: setShared,
+      setQuickCommands,
+      ...overrides,
+    });
+    return { provider, setShared, getShared, setQuickCommands, sharedStore };
+  }
+
+  /** 把可交互 webview 注册为广播目标（postMessage 只发 _view/_panels） */
+  function attachBroadcastWebview(provider: unknown) {
+    const webview = createInteractiveWebview();
+    (provider as any)._setupWebviewMessageHandler(webview);
+    (provider as any)._panels.set({ webview }, 'm1');
+    return webview;
+  }
+
+  async function saveQc(provider: unknown, data: Record<string, unknown>) {
+    const webview = attachBroadcastWebview(provider);
+    await webview.handlers[0]({ type: 'saveQuickCommands', ...data });
+    return webview.posted.filter((m) => m.type === 'quickCommandsSync');
+  }
+
+  it('shared mode (default): saves to the shared store and broadcasts scope=shared', async () => {
+    const { provider, setShared, setQuickCommands } = createQcProvider();
+    const commands = [{ id: 'c1', label: 'L', value: 'AT' }];
+
+    const syncs = await saveQc(provider, { commands });
+
+    expect(setShared).toHaveBeenCalledWith(commands);
+    expect(setQuickCommands).not.toHaveBeenCalled();
+    expect(syncs).toHaveLength(1);
+    expect(syncs[0]).toMatchObject({ scope: 'shared', commands });
+  });
+
+  it('per-monitor mode: saves to the addressed monitor and broadcasts monitorId', async () => {
+    (vscode as any).__configStore.quickCommandsScope = 'per-monitor';
+    try {
+      const { provider, setShared, setQuickCommands } = createQcProvider();
+      const commands = [{ id: 'c1', label: 'L', value: 'AT' }];
+
+      const syncs = await saveQc(provider, { monitorId: 'm1', commands });
+
+      expect(setQuickCommands).toHaveBeenCalledWith('m1', commands);
+      expect(setShared).not.toHaveBeenCalled();
+      expect(syncs).toHaveLength(1);
+      expect(syncs[0]).toMatchObject({ monitorId: 'm1', commands });
+    } finally {
+      delete (vscode as any).__configStore.quickCommandsScope;
+    }
+  });
+
+  it('restoreState carries the scope and the shared list', () => {
+    const shared = [{ id: 's1', label: 'S', value: 'ATZ' }];
+    const runtime = createRuntime();
+    const { provider } = createQcProvider({
+      getSharedQuickCommands: () => shared,
+      runtime: (id: string) => (id === 'm1' ? runtime : undefined),
+    });
+
+    const webview = createInteractiveWebview();
+    (provider as any)._initializeView(webview, 'm1');
+    (provider as any)._sendInitialState(webview, 'm1');
+
+    const restore = webview.posted.find((m) => m.type === 'restoreState');
+    expect(restore).toBeDefined();
+    expect(restore.quickCommandsScope).toBe('shared');
+    expect(restore.sharedQuickCommands).toBe(shared);
+  });
+
+  it('scope change bridges per-monitor lists into the empty shared store and broadcasts', () => {
+    const { provider, getShared } = createQcProvider({
+      registry: { get: (id: string) => (id === 'm1' ? { quickCommands: [{ id: 'p1', label: 'P', value: 'AT' }] } : undefined) },
+    });
+    const webview = attachBroadcastWebview(provider);
+    // shared 键为空 → 从第一个非空监视器导入
+    expect(getShared()).toEqual([]);
+
+    provider.handleQuickCommandsScopeChange();
+
+    expect(getShared()).toEqual([{ id: 'p1', label: 'P', value: 'AT' }]);
+    const scopeMsg = webview.posted.find((m) => m.type === 'quickCommandsScopeChange');
+    expect(scopeMsg).toMatchObject({ scope: 'shared' });
+    expect(scopeMsg.sharedQuickCommands).toEqual([{ id: 'p1', label: 'P', value: 'AT' }]);
   });
 });
 

@@ -13,6 +13,9 @@
 (function () {
   // @ts-ignore
   const vscode = acquireVsCodeApi();
+  // 供 HTML 模板里的全局错误上报探针复用：VS Code 的 acquireVsCodeApi 只允许调用
+  // 一次（二次调用抛错），探针在错误时刻必须用这里的已获取实例
+  window.__serialAgentVscodeApi = vscode;
 
   const MAX_HISTORY = 20;
   // 显示缓冲上限按 UTF-8 总字节数限制，大小来自后台配置项 serialagent-plus.logBufferKB
@@ -183,6 +186,16 @@
   let editingQuickCommandId = '';
   let frozenLog = false;
   let activeLogFilter = '';
+  // 触发/顺序行"有用户编辑未落盘"脏标记。声明必须在任何渲染路径之前：
+  // 初始化序列 restoreWebviewState → setAdvancedPanelOpen → renderTriggerList
+  // 在模块后续代码执行前就会触发渲染（let 的 TDZ 会在此前访问时直接崩溃，
+  // 导致整个 webview JS 失效——面板只剩静态 HTML，消息链路全断）
+  let triggerEditDirty = false;
+  let sequenceEditDirty = false;
+  /** 快捷指令维护模式（serialagent-plus.quickCommandsScope）：shared=共用（默认）/ per-monitor=按监视器 */
+  let qcScope = 'shared';
+  /** shared 模式的共用快捷指令（所有监视器显示/编辑同一份） */
+  let sharedQuickCommands = [];
   let normalSendHeight;
   /** 标题行重命名进行中：renderMonitors 不覆盖正在编辑的输入框 */
   let titleRenameActive = false;
@@ -772,7 +785,10 @@
 
   // ---- 触发模式发送（接收行包含触发内容 → 延时回复；10 行，每行独立生效/延时/HEX）----
   let triggerSaveTimer = null;
-
+  /** 触发行有用户编辑未落盘。flush 只冲刷"脏"内容：行 DOM 只在面板展开时重建，
+   * 目标监视器面板收起的切换不重渲染，DOM 可能仍是上一监视器的行——按内容差异
+   * 保存会把上一监视器的行写进当前桶（串台）并毁掉当前桶的行（丢失）。
+   * （声明已移至文件顶部：见 triggerEditDirty 注释——TDZ） */
   function triggerRowPlaceholders(hex) {
     return hex
       ? { trigger: t('triggerMatchHexPh'), reply: t('triggerReplyHexPh') }
@@ -791,6 +807,7 @@
   /** 按当前监视器的触发规则重建编辑界面；不足 TRIGGER_ROW_MIN 行时补空行（焦点在行内时由调用方避免重建） */
   function renderTriggerList() {
     if (!triggerList) { return; }
+    triggerEditDirty = false; // 重建后 DOM 与桶同步，无未落盘编辑
     const saved = activeBucket().triggers;
     const rows = saved.length >= TRIGGER_ROW_MIN
       ? saved
@@ -908,26 +925,35 @@
     });
   }
 
-  /** 编辑防抖上送：收集 DOM 行 → 入桶 → saveTriggers（扩展持久化并广播） */
+  /** 编辑防抖上送：收集 DOM 行 → 入桶 → saveTriggers（扩展持久化并广播）。
+   * 调度时捕获 monitorId：fire 时若已切换监视器，switchMonitor 的 flush 已保存，
+   * 且 DOM 已重渲染为其他监视器的行——此时丢弃，防止把 A 的行写进当前监视器 */
   function scheduleTriggerSave() {
+    const monitorId = activeMonitorId;
+    triggerEditDirty = true;
     if (triggerSaveTimer) { clearTimeout(triggerSaveTimer); }
     triggerSaveTimer = setTimeout(() => {
       triggerSaveTimer = null;
-      const bucket = activeBucket();
+      if (activeMonitorId !== monitorId) { triggerEditDirty = false; return; }
+      const bucket = bucketFor(monitorId);
       bucket.triggers = collectTriggersFromDom();
-      vscode.postMessage({ type: 'saveTriggers', monitorId: activeMonitorId, triggers: bucket.triggers });
+      vscode.postMessage({ type: 'saveTriggers', monitorId, triggers: bucket.triggers });
+      triggerEditDirty = false;
     }, 300);
   }
 
-  /** 切换监视器/面板重建前冲刷未落盘的触发编辑（防抖窗口内的输入不丢失） */
+  /** 切换监视器/面板重建前冲刷未落盘的触发编辑（防抖窗口内的输入不丢失）。
+   * 仅冲刷用户编辑过的"脏"内容（见 triggerEditDirty 注释） */
   function flushTriggerEdits() {
     if (triggerSaveTimer) {
       clearTimeout(triggerSaveTimer);
       triggerSaveTimer = null;
     }
-    if (!triggerList || triggerList.children.length === 0) { return; }
+    if (!triggerEditDirty) { return; }
+    if (!triggerList || triggerList.children.length === 0) { triggerEditDirty = false; return; }
     const bucket = activeBucket();
     const collected = collectTriggersFromDom();
+    triggerEditDirty = false;
     if (JSON.stringify(collected) !== JSON.stringify(bucket.triggers)) {
       bucket.triggers = collected;
       vscode.postMessage({ type: 'saveTriggers', monitorId: activeMonitorId, triggers: collected });
@@ -974,10 +1000,12 @@
 
   // ---- 顺序发送（按顺序号升序逐行发送，行间延时；0 = 不参与顺序，仅单击发送）----
   let sequenceSaveTimer = null;
+  /** 顺序行脏标记（声明已移至文件顶部，见 triggerEditDirty 注释——TDZ） */
 
   /** 按当前监视器的顺序发送行重建编辑界面；不足 SEQUENCE_ROW_MIN 行时补空行 */
   function renderSequenceList() {
     if (!sequenceList) { return; }
+    sequenceEditDirty = false; // 重建后 DOM 与桶同步，无未落盘编辑
     const saved = activeBucket().sequences;
     const rows = saved.length >= SEQUENCE_ROW_MIN
       ? saved
@@ -1118,11 +1146,14 @@
     ];
   }
 
-  /** 编辑防抖上送 */
+  /** 编辑防抖上送（调度时捕获 monitorId；已切换监视器则丢弃——flush 已保存，防串桶） */
   function scheduleSequenceSave() {
+    const monitorId = activeMonitorId;
+    sequenceEditDirty = true;
     if (sequenceSaveTimer) { clearTimeout(sequenceSaveTimer); }
     sequenceSaveTimer = setTimeout(() => {
       sequenceSaveTimer = null;
+      if (activeMonitorId !== monitorId) { sequenceEditDirty = false; return; }
       saveSequenceRows();
     }, 300);
   }
@@ -1132,17 +1163,22 @@
     const bucket = activeBucket();
     bucket.sequences = collectSequenceRowsFromDom();
     vscode.postMessage({ type: 'saveSequences', monitorId: activeMonitorId, sequences: bucket.sequences });
+    sequenceEditDirty = false;
   }
 
-  /** 切换监视器/面板重建前冲刷未落盘的顺序编辑 */
+  /** 切换监视器/面板重建前冲刷未落盘的顺序编辑。
+   * 仅冲刷用户编辑过的"脏"内容（与 flushTriggerEdits 同理：面板收起时 DOM
+   * 可能仍是上一监视器的行，非脏则跳过，防止串台/丢行） */
   function flushSequenceEdits() {
     if (sequenceSaveTimer) {
       clearTimeout(sequenceSaveTimer);
       sequenceSaveTimer = null;
     }
-    if (!sequenceList || sequenceList.children.length === 0) { return; }
+    if (!sequenceEditDirty) { return; }
+    if (!sequenceList || sequenceList.children.length === 0) { sequenceEditDirty = false; return; }
     const bucket = activeBucket();
     const collected = collectSequenceRowsFromDom();
+    sequenceEditDirty = false;
     if (JSON.stringify(collected) !== JSON.stringify(bucket.sequences)) {
       bucket.sequences = collected;
       vscode.postMessage({ type: 'saveSequences', monitorId: activeMonitorId, sequences: collected });
@@ -1373,15 +1409,15 @@
         hexSend: !!quickCommandHexInput?.checked,
       };
 
-      const bucket = activeBucket();
-      const existingIndex = bucket.quickCommands.findIndex((item) => item.id === command.id);
+      const list = activeQuickCommands();
+      const existingIndex = list.findIndex((item) => item.id === command.id);
+      const next = list.slice();
       if (existingIndex !== -1) {
-        bucket.quickCommands.splice(existingIndex, 1, command);
+        next.splice(existingIndex, 1, command);
       } else {
-        bucket.quickCommands.unshift(command);
+        next.unshift(command);
       }
-
-      bucket.quickCommands = bucket.quickCommands.slice(0, 12);
+      setActiveQuickCommands(next.slice(0, 12));
       persistQuickCommands();
       renderQuickCommands();
       resetQuickCommandForm();
@@ -1664,9 +1700,8 @@
     if (optHex) { optHex.checked = !!config.hexMode; }
     if (encodingSelect) { encodingSelect.value = config.encoding === 'gbk' ? 'gbk' : 'utf8'; }
     if (rxIdleWrapInput) { rxIdleWrapInput.value = String(config.rxIdleWrapMs || 20); }
-    if (typeof config.logBufferKB === 'number') {
-      logBufferKB = Math.max(1, Math.min(10240, Math.floor(config.logBufferKB) || 1024));
-    }
+    // logBufferKB 是全局设置：不从各监视器配置读取（仅由 updateLogBuffer 消息驱动），
+    // 否则切换监视器会按各桶的旧值来回漂移视图渲染上限
     syncBaudratePreset();
     updateMonitorConfigChips();
   }
@@ -1714,6 +1749,21 @@
     bucket.ui = state; // 本视口即时入桶
     bucket.sendDraft = state.sendDraft;
     vscode.postMessage({ type: 'uiStateChange', monitorId: activeMonitorId, state });
+  }
+
+  /** 全新监视器的默认纯 UI 状态（与 webview HTML 初始勾选一致：
+   * 时间戳/回显/自动滚动开、HEX 发送关、未冻结、无过滤）。bucket.ui 缺失
+   * （新建监视器本窗/他窗创建，尚未有自己的状态）时按此回退，不继承上一个监视器 */
+  function defaultUiState() {
+    return {
+      showTimestamp: true,
+      hexSend: false,
+      echo: true,
+      autoScroll: true,
+      frozenLog: false,
+      logFilter: '',
+      periodicInterval: 1000,
+    };
   }
 
   /** 应用另一视口同步来的 UI 状态（程序赋值不触发事件，无回环） */
@@ -1766,7 +1816,27 @@
     vscode.postMessage({ type: 'saveConfig', monitorId: activeMonitorId, config: collectCurrentConfig() });
   }
 
+  /** 快捷指令维护模式（serialagent-plus.quickCommandsScope）：shared=共用（默认）/ per-monitor=按监视器。
+
+  /** 当前生效的快捷指令列表：shared 模式取共用列表，per-monitor 取当前监视器的桶 */
+  function activeQuickCommands() {
+    return qcScope === 'shared' ? sharedQuickCommands : activeBucket().quickCommands;
+  }
+
+  /** 替换当前生效的快捷指令列表（保存前本地更新，随后 persist 上送） */
+  function setActiveQuickCommands(next) {
+    if (qcScope === 'shared') {
+      sharedQuickCommands = next;
+    } else {
+      activeBucket().quickCommands = next;
+    }
+  }
+
   function persistQuickCommands() {
+    if (qcScope === 'shared') {
+      vscode.postMessage({ type: 'saveQuickCommands', commands: sharedQuickCommands });
+      return;
+    }
     if (!activeMonitorId) { return; }
     vscode.postMessage({ type: 'saveQuickCommands', monitorId: activeMonitorId, commands: activeBucket().quickCommands });
   }
@@ -1781,7 +1851,7 @@
       return;
     }
 
-    const quickCommands = activeBucket().quickCommands;
+    const quickCommands = activeQuickCommands();
     quickCommandBar?.classList.toggle('hidden', quickCommands.length === 0);
     quickCommandList.innerHTML = '';
     if (quickCommands.length === 0) {
@@ -1810,7 +1880,7 @@
 
     quickCommandManageList.innerHTML = '';
 
-    activeBucket().quickCommands.forEach((command) => {
+    activeQuickCommands().forEach((command) => {
       const row = document.createElement('div');
       row.className = 'quick-command-manage-item';
 
@@ -1834,8 +1904,7 @@
       deleteBtn.className = 'btn-secondary btn-compact';
       deleteBtn.textContent = t('qcDelete');
       deleteBtn.addEventListener('click', () => {
-        const bucket = activeBucket();
-        bucket.quickCommands = bucket.quickCommands.filter((item) => item.id !== command.id);
+        setActiveQuickCommands(activeQuickCommands().filter((item) => item.id !== command.id));
         persistQuickCommands();
         renderQuickCommands();
         if (editingQuickCommandId === command.id) {
@@ -2337,12 +2406,32 @@
       }
 
       case 'quickCommandsSync': {
-        // 另一视口增删改快捷指令后同步（按监视器分桶）
+        if (message.scope === 'shared') {
+          // shared 模式：任一视口的编辑同步到共用列表（所有监视器一致）
+          if (Array.isArray(message.commands)) {
+            sharedQuickCommands = message.commands;
+            renderQuickCommands();
+          }
+          break;
+        }
+        // per-monitor 模式：另一视口增删改后同步（按监视器分桶）
         if (Array.isArray(message.commands) && typeof message.monitorId === 'string' && message.monitorId) {
           bucketFor(message.monitorId).quickCommands = message.commands;
           if (message.monitorId === activeMonitorId) {
             renderQuickCommands();
           }
+        }
+        break;
+      }
+
+      case 'quickCommandsScopeChange': {
+        // 维护模式切换（设置项变更）：更新数据源并重渲染（数据桥接已在扩展侧完成）
+        if (message.scope === 'shared' || message.scope === 'per-monitor') {
+          qcScope = message.scope;
+          if (message.scope === 'shared' && Array.isArray(message.sharedQuickCommands)) {
+            sharedQuickCommands = message.sharedQuickCommands;
+          }
+          renderQuickCommands();
         }
         break;
       }
@@ -2443,6 +2532,55 @@
 
       case 'monitorsChanged': {
         if (!Array.isArray(message.monitors)) { break; }
+        // 新监视器的桶补水（桶 config 为空 = 本窗从未见过，含本窗/他窗新建）：
+        // 切换时配置表单显示它自己的配置（新建 = 默认配置），
+        // 不沿用当前监视器的表单值（否则切走时还会把泄漏值存进新桶）
+        for (const info of message.monitors) {
+          if (info && info.config && !bucketFor(info.id).config) {
+            bucketFor(info.id).config = info.config;
+          }
+        }
+        // 另一窗口修改的触发/顺序/快捷指令规则随广播同步进桶；
+        // 当前视口正在编辑的行暂不覆盖，防打断输入。"正在编辑"含两种状态：
+        // 1. 焦点仍在行列表内；2. 防抖保存仍挂起（输入后 300ms 内焦点已移出——
+        //    此时广播的规则快照早于未落盘的编辑，覆盖桶/重渲染 DOM 会让挂起的
+        //    防抖把陈旧 DOM 存回去，用户最后几次输入静默丢失）
+        // 挂起的防抖必属于当前监视器：所有监视器切换都先经 switchMonitor 的 flush
+        const triggerEditPending = triggerSaveTimer !== null
+          || !!triggerList?.contains(document.activeElement);
+        const sequenceEditPending = sequenceSaveTimer !== null
+          || !!sequenceList?.contains(document.activeElement);
+        if (message.rules && typeof message.rules === 'object') {
+          for (const [id, rules] of Object.entries(message.rules)) {
+            const bucket = bucketFor(id);
+            if (Array.isArray(rules.triggers)) {
+              if (!(id === activeMonitorId && triggerEditPending)) {
+                bucket.triggers = normalizeTriggers(rules.triggers);
+              }
+            }
+            if (Array.isArray(rules.sequences)) {
+              if (!(id === activeMonitorId && sequenceEditPending)) {
+                bucket.sequences = normalizeSequences(rules.sequences);
+              }
+            }
+            if (Array.isArray(rules.quickCommands)) {
+              bucket.quickCommands = rules.quickCommands;
+            }
+          }
+          if (activeMonitorId && message.rules[activeMonitorId] && qcScope !== 'shared') {
+            renderQuickCommands();
+            // 当前监视器的规则被另一窗口修改且本视口未在编辑：重建 DOM 对齐最新桶，
+            // 避免旧 DOM 在下一次防抖保存时反向覆盖新规则
+            if (
+              displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')
+              && !triggerEditPending
+            ) { renderTriggerList(); }
+            if (
+              displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')
+              && !sequenceEditPending
+            ) { renderSequenceList(); }
+          }
+        }
         applyMonitors(message.monitors);
         break;
       }
@@ -2581,6 +2719,13 @@
       }
 
       case 'restoreState': {
+        // 快捷指令维护模式与共用列表（per-monitor 模式忽略共用列表，各桶自带）
+        if (message.quickCommandsScope === 'shared' || message.quickCommandsScope === 'per-monitor') {
+          qcScope = message.quickCommandsScope;
+        }
+        if (Array.isArray(message.sharedQuickCommands)) {
+          sharedQuickCommands = message.sharedQuickCommands;
+        }
         if (Array.isArray(message.monitors) && message.monitors.length > 0) {
           // 每个监视器的配置与发送历史入桶
           for (const info of message.monitors) {
@@ -2632,6 +2777,10 @@
   // ---- 多监视器标签栏 ----
   // 编辑器面板视图（无标签栏）：不跟随新建切换激活标签，只在绑定监视器消失时回退
   const isPanelView = !!window.__isPanelView;
+  // 本视口刚点击了"新建监视器"：monitorsChanged 到达时切换到第一个新 id 后清标志。
+  // 其他来源的新 id（另一窗口创建）不打断当前编辑——自动切走会让用户后续输入
+  // 静默写进别的监视器（触发行内容"串到其他监控器"的元凶）
+  let selfCreatePending = false;
 
   function applyMonitors(nextMonitors, options) {
     const restore = !!(options && options.restore);
@@ -2650,10 +2799,11 @@
       const targetPos = Math.max(0, Math.min(oldPos < 0 ? 0 : oldPos, sortedNew.length - 1));
       const targetId = (sortedNew[targetPos] || monitors[0]).id;
       switchMonitor(targetId, { restore, force: true });
-    } else if (!restore && !isPanelView) {
-      // 新建监视器：仅标签管理视口（侧边栏）自动切换到它；编辑器面板保持绑定不变
+    } else if (!restore && !isPanelView && selfCreatePending) {
+      // 本视口主动新建：切换到第一个新监视器（另一窗口创建的不切换，避免打断编辑）
       const created = monitors.find((m) => !previousIds.has(m.id));
       if (created) {
+        selfCreatePending = false;
         switchMonitor(created.id);
       } else {
         renderMonitors();
@@ -2706,11 +2856,15 @@
     if (sendInput && (bucket.sendDraft || !restore)) {
       sendInput.value = bucket.sendDraft || '';
     }
-    if (bucket.config) {
-      applyConfigToInputs(bucket.config); // 表单切换为该监视器的配置
-    }
+    // 表单切换为该监视器的配置；桶 config 缺失（广播丢失等异常）时用内置默认值
+    // （空对象 → applyConfigToInputs 内部各字段默认），绝不继承当前监视器的表单值
+    applyConfigToInputs(bucket.config || {});
     if (bucket.ui) {
       applyUiStateSync(bucket.ui); // 恢复该监视器上次的完整 UI 状态（含视图选项）
+    } else {
+      // 新建监视器（本窗/他窗创建，尚未有自己的 UI 状态）：应用默认 UI 状态，
+      // 不继承上一个监视器的回显/自动滚动/HEX 发送/冻结/过滤（首次交互后才有自己的状态）
+      applyUiStateSync(defaultUiState());
     }
     // 周期发送定时器在宿主侧跨标签继续跑；勾选/数值按桶内 periodic 状态恢复
     if (optPeriodicSend) { optPeriodicSend.checked = bucket.periodic.enabled; }
@@ -2940,6 +3094,9 @@
   }
 
   monitorAddBtn?.addEventListener('click', () => {
+    selfCreatePending = true;
+    // 创建被拒（达到上限等）时收不到 monitorsChanged：超时自动失效，避免误切换
+    setTimeout(() => { selfCreatePending = false; }, 5000);
     vscode.postMessage({ type: 'addMonitor' });
   });
 

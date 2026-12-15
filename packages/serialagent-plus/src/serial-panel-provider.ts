@@ -74,6 +74,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     private readonly _context: vscode.ExtensionContext,
     private readonly _host: MonitorHost,
     private readonly _onStatusChange: (connected: boolean, portPath?: string, baudRate?: number) => void,
+    private readonly _outputChannel?: { appendLine(message: string): void },
   ) {
     this._portAutoRefresh = new PortAutoRefresh(
       this._host.primary().manager,
@@ -87,7 +88,26 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   public handleHostEvent(event: MonitorHostEvent): void {
     switch (event.type) {
       case 'metas': {
-        this.postMessage({ type: 'monitorsChanged', monitors: event.monitors });
+        // 监视器元数据 + 各自的配置与触发/顺序/快捷指令规则：新监视器（本窗/他窗
+        // 新建）的桶据此补水——切换时表单与规则显示它自己的状态（新建 = 默认），
+        // 而不是沿用当前监视器的表单值；另一窗口的规则修改也随广播同步（webview
+        // 端有"正在编辑的行不覆盖"保护）
+        const rules: Record<string, { triggers: unknown[]; sequences: unknown[]; quickCommands: unknown[] }> = {};
+        for (const m of event.monitors) {
+          const meta = this._host.registry.get(m.id);
+          if (meta) {
+            rules[m.id] = {
+              triggers: meta.triggers,
+              sequences: meta.sequences,
+              quickCommands: meta.quickCommands,
+            };
+          }
+        }
+        const monitors = event.monitors.map((m) => {
+          const rt = this._host.runtime(m.id);
+          return rt ? { ...m, config: rt.manager.config } : m;
+        });
+        this.postMessage({ type: 'monitorsChanged', monitors, rules });
         // 重命名刷新面板标题；被删除监视器的编辑器面板同步关闭
         const alive = new Set(event.monitors.map((m) => m.id));
         for (const id of [...this._logRings.keys()]) {
@@ -149,6 +169,20 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           intervalMs: event.intervalMs,
         });
         break;
+      case 'logBuffer': {
+        // 全局日志缓冲上限变化（工作区设置或 MCP update_monitor_config）：
+        // manager 已由 host 统一应用，这里按新上限裁剪回放环并推送所有 webview
+        const limit = event.kb * 1024;
+        for (const ring of this._logRings.values()) {
+          while (ring.entries.length > 1 && ring.bytes > limit) {
+            const oldest = ring.entries.shift();
+            if (!oldest) { break; }
+            ring.bytes -= Buffer.byteLength(oldest.text, 'utf8');
+          }
+        }
+        this.postMessage({ type: 'updateLogBuffer', logBufferKB: event.kb, logRenderLines: this._readLogRenderLines() });
+        break;
+      }
       case 'sequenceState':
         this.postMessage({ type: 'sequenceState', monitorId: event.monitorId, running: event.running });
         break;
@@ -190,6 +224,8 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
 
   dispose(): void {
     this._portAutoRefresh.dispose();
+    for (const d of this._webviewDisposables.values()) { d.dispose(); }
+    this._webviewDisposables.clear();
   }
 
   public resolveWebviewView(
@@ -236,6 +272,10 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
 
     panel.onDidDispose(() => {
       this._panels.delete(panel);
+      // 撤销该面板 webview 的消息监听并从持有表移除：否则 Map 累积已销毁的
+      // webview（含监听器闭包及捕获的 provider）造成整会话泄漏
+      this._webviewDisposables.get(panel.webview)?.dispose();
+      this._webviewDisposables.delete(panel.webview);
       this._persistOpenPanels();
       this._updatePortRefreshVisibility();
     });
@@ -474,6 +514,13 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     };
   }
 
+  /** 快捷指令维护模式（shared=共用（默认）/ per-monitor=按监视器） */
+  private _quickCommandsScope(): 'shared' | 'per-monitor' {
+    return vscode.workspace
+      .getConfiguration('serialagent-plus')
+      .get<'shared' | 'per-monitor'>('quickCommandsScope', 'shared');
+  }
+
   /** 启动时是否自动连接保存的端口（默认关闭） */
   private _readAutoConnectSetting(): boolean {
     return vscode.workspace
@@ -482,8 +529,61 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   }
 
   /** 设置变更：把 UI 开关同步到所有视口 */
+  /**
+   * 共用快捷指令跨窗口同步广播：窗口聚焦检测到他窗修改过 shared 键时，
+   * 把最新列表推给本窗所有 webview（scope=shared 的 quickCommandsSync 消息，
+   * webview 端直接更新共用列表并重渲染）。
+   */
+  public handleSharedQuickCommandsSync(): void {
+    this.postMessage({
+      type: 'quickCommandsSync',
+      scope: 'shared',
+      commands: this._host.getSharedQuickCommands(),
+    });
+  }
+
   public handleUiOptionsChange(): void {
     this.postMessage({ type: 'uiOptions', ...this._readUiOptions() });
+  }
+
+  /**
+   * 快捷指令模式变更（quickCommandsScope）：桥接已有数据并广播到所有视口。
+   * - →shared：全局键为空时，取第一个非空监视器的列表作为共用列表
+   *   （老用户升级到默认 shared 模式时已有的按监视器指令无缝进入共用列表；幂等）
+   * - →per-monitor：共用列表非空时，复制进所有空监视器（分别编辑的起点，
+   *   已有各自列表的监视器不动）
+   * 激活时也会调用（见 activate 的初始桥接，仅 shared 方向且幂等）
+   */
+  public handleQuickCommandsScopeChange(initial = false): void {
+    const scope = this._quickCommandsScope();
+    if (scope === 'shared') {
+      if (this._host.getSharedQuickCommands().length === 0) {
+        for (const info of this._host.list()) {
+          const meta = this._host.registry.get(info.id);
+          if (meta && meta.quickCommands.length > 0) {
+            this._host.setSharedQuickCommands(meta.quickCommands);
+            break;
+          }
+        }
+      }
+    } else if (!initial) {
+      // 激活时的初始桥接不做 per-monitor 方向复制：per-monitor 模式下新建的
+      // 监视器应从空列表开始（复制仅在用户显式切换模式的事件时执行一次）
+      const shared = this._host.getSharedQuickCommands();
+      if (shared.length > 0) {
+        for (const info of this._host.list()) {
+          const meta = this._host.registry.get(info.id);
+          if (meta && meta.quickCommands.length === 0) {
+            this._host.setQuickCommands(info.id, shared);
+          }
+        }
+      }
+    }
+    this.postMessage({
+      type: 'quickCommandsScopeChange',
+      scope,
+      sharedQuickCommands: scope === 'shared' ? this._host.getSharedQuickCommands() : undefined,
+    });
   }
 
   /**
@@ -495,16 +595,9 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     this.postMessage({ type: 'language', language: this._effectiveLanguage() });
   }
 
-  /** 配置变化：同步所有监视器与已打开的 webview */
+  /** 配置变化：同步所有监视器与已打开的 webview（经 host 统一应用并广播） */
   public handleLogBufferConfigChange(): void {
-    const kb = this._readLogBufferKB();
-    for (const rt of this._host.list().map((info) => this._host.runtime(info.id))) {
-      rt?.manager.updateSettings({ logBufferKB: kb });
-    }
-    for (const ring of this._logRings.values()) {
-      this._trimLogRing(ring);
-    }
-    this.postMessage({ type: 'updateLogBuffer', logBufferKB: kb, logRenderLines: this._readLogRenderLines() });
+    this._host.updateLogBufferKB(this._readLogBufferKB());
   }
 
   /** 与 webview 的 formatLogTimestamp 输出一致（含尾随空格），回放时原样追加 */
@@ -733,9 +826,14 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       type: 'restoreState',
       monitors,
       serialProfiles: this._loadSerialProfiles(),
+      quickCommandsScope: this._quickCommandsScope(),
+      sharedQuickCommands: this._host.getSharedQuickCommands(),
       uiState: this._loadPanelUiState(),
       options: this._readUiOptions(),
     });
+    // 全局日志缓冲上限直发本视口：webview 不再从各监视器配置里读该字段
+    // （它是全局设置；激活时的广播可能早于脚本就绪而丢失，ready 后会重发）
+    send({ type: 'updateLogBuffer', logBufferKB: this._readLogBufferKB(), logRenderLines: this._readLogRenderLines() });
 
     // 编辑器面板绑定指定监视器：恢复完成后切换激活标签
     if (monitorId) {
@@ -769,13 +867,31 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     }
   }
 
+  /** webview 消息监听器（按 webview 持有；dispose 时统一撤销，防 webview 重载后失联） */
+  private _webviewDisposables = new Map<vscode.Webview, vscode.Disposable>();
+
   private _setupWebviewMessageHandler(webview: vscode.Webview, boundMonitorId?: string): void {
-    webview.onDidReceiveMessage(async (data) => {
+    // 每个物理 webview 只注册一次消息监听：webview HTML 重设/iframe 重载后
+    // VS Code 会重建 postMessage 通道，但旧监听器的注册可能随 Disposable 被
+    // GC 而丢失（返回值未持有时偶发失效），且重复 resolve 会造成双注册
+    // （一条消息处理两次：addMonitor 建两个监视器等）。持有 Disposable 并幂等注册
+    const existing = this._webviewDisposables.get(webview);
+    if (existing) { return; }
+    const disposable = webview.onDidReceiveMessage(async (data) => {
       const monitorId = typeof data.monitorId === 'string' ? data.monitorId : '';
       switch (data.type) {
         case 'ready': {
           // 视口脚本已注册消息监听：补发初始状态（首次下发可能早于脚本就绪而丢失）
           this._sendInitialState(webview, boundMonitorId);
+          break;
+        }
+
+        case 'webviewError': {
+          // webview 未捕获异常上报：直接写 Bridge 输出频道（面板故障可诊断）
+          const msg = typeof data.message === 'string' ? data.message : String(data.message);
+          const stack = typeof data.stack === 'string' ? data.stack : '';
+          this._outputChannel?.appendLine(`[Serial Agent Plus] webview error: ${msg}`);
+          if (stack) { this._outputChannel?.appendLine(stack.split('\n').slice(0, 6).join('\n')); }
           break;
         }
 
@@ -967,10 +1083,17 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         }
 
         case 'saveQuickCommands': {
-          // 快捷指令按监视器持久化（注册表），广播到所有视口
-          if (!monitorId || !Array.isArray(data.commands)) { break; }
-          const saved = this._host.setQuickCommands(monitorId, data.commands);
-          this.postMessage({ type: 'quickCommandsSync', monitorId, commands: saved });
+          if (!Array.isArray(data.commands)) { break; }
+          if (this._quickCommandsScope() === 'shared') {
+            // shared 模式：所有监视器共用一份（全局键），编辑立即对全部监视器生效
+            const saved = this._host.setSharedQuickCommands(data.commands);
+            this.postMessage({ type: 'quickCommandsSync', scope: 'shared', commands: saved });
+          } else {
+            // per-monitor 模式：按监视器持久化（注册表），广播到所有视口
+            if (!monitorId) { break; }
+            const saved = this._host.setQuickCommands(monitorId, data.commands);
+            this.postMessage({ type: 'quickCommandsSync', monitorId, commands: saved });
+          }
           break;
         }
 
@@ -1032,6 +1155,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         }
       }
     });
+    this._webviewDisposables.set(webview, disposable);
   }
 
   private _normalizeFlowControl(value: unknown): SerialConfig['flowControl'] {
@@ -1188,7 +1312,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
 
     <div class="options-bar">
       <label class="option-item" title="${T('optTimeTip')}" data-i18n-title="optTimeTip">
-        <input type="checkbox" id="opt-timestamp" />
+        <input type="checkbox" id="opt-timestamp" checked />
         <span data-i18n="optTime">${T('optTime')}</span>
       </label>
       <label class="option-item" title="${T('optHexRecvTip')}" data-i18n-title="optHexRecvTip">
@@ -1315,6 +1439,36 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   </section>
   </div>
 
+  <script nonce="${nonce}">
+    // 全局错误上报：任何未捕获异常（含初始化期）立刻发回扩展宿主写进 Bridge
+    // 输出频道（面板空白/功能失效时可直接看到根因，而不是静默白屏）。
+    // 注意：不能在错误时刻调 acquireVsCodeApi（二次调用会抛错，且 main.js 可能
+    // 已获取过实例）——优先用 main.js 发布的 window.__serialAgentVscodeApi；
+    // 仅当 main.js 尚未执行（加载失败等）时才自己获取一次
+    window.addEventListener('error', (e) => {
+      try {
+        var api = window.__serialAgentVscodeApi;
+        if (!api) {
+          try { api = acquireVsCodeApi(); } catch (_) { return; }
+        }
+        api.postMessage({
+          type: 'webviewError', message: String(e.message),
+          stack: String(e.error && e.error.stack || '').slice(0, 2000),
+        });
+      } catch (_) { /* 上报失败不二次抛错 */ }
+    });
+    window.addEventListener('unhandledrejection', (e) => {
+      try {
+        var api = window.__serialAgentVscodeApi;
+        if (!api) {
+          try { api = acquireVsCodeApi(); } catch (_) { return; }
+        }
+        api.postMessage({
+          type: 'webviewError', message: 'unhandledrejection: ' + String(e.reason), stack: '',
+        });
+      } catch (_) { /* 上报失败不二次抛错 */ }
+    });
+  </script>
   <script nonce="${nonce}" src="${hexFormatUri}"></script>
   <script nonce="${nonce}" src="${i18nUri}"></script>
   <script nonce="${nonce}" src="${scriptUri}"></script>

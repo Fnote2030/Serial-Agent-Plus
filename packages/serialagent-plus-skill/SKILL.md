@@ -177,8 +177,9 @@ Typical examples:
 - `rename_monitor`: rename a monitor; names are unique, the index never
   changes.
 - `update_monitor_config`: update display-level config (lineEnding, encoding,
-  hexMode, showTimestamp, rxIdleWrapMs, flowControl, logBufferKB). Connection
-  parameters (port/baud/...) are set at connect time.
+  hexMode, showTimestamp, rxIdleWrapMs, flowControl). `logBufferKB` is a global
+  setting — it applies to all monitors at once, not just the addressed one.
+  Connection parameters (port/baud/...) are set at connect time.
 
 ### Targeting a monitor
 

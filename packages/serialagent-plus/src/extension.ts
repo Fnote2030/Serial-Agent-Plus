@@ -78,7 +78,14 @@ export function activate(context: vscode.ExtensionContext) {
   // 保存侧由注册表按监视器 id 合并 + 删除墓碑，杜绝整份覆盖他窗变更）
   context.subscriptions.push(
     vscode.window.onDidChangeWindowState((state) => {
-      if (state.focused) { monitorHost.refreshMonitors(); }
+      if (state.focused) {
+        monitorHost.refreshMonitors();
+        // 共用快捷指令跨窗口同步：他窗修改过时广播最新列表（默认 shared 模式下
+        // 监视器级同步覆盖不到该键；聚焦是唯一的可靠拉取时机）
+        if (monitorHost.hasSharedQuickCommandsChanged()) {
+          provider.handleSharedQuickCommandsSync();
+        }
+      }
     }),
   );
 
@@ -138,10 +145,13 @@ export function activate(context: vscode.ExtensionContext) {
     );
   }
 
-  const provider = new SerialPanelProvider(context, monitorHost, () => { updateStatusBarAggregate(); });
+  const provider = new SerialPanelProvider(context, monitorHost, () => { updateStatusBarAggregate(); }, bridgeOutputChannel);
   serialPanelProviderRef = provider;
   // 面板未打开时（如仅经 MCP bridge 连接）也保证日志缓冲上限来自工作区设置
   provider.handleLogBufferConfigChange();
+  // 快捷指令默认共用（quickCommandsScope=shared）：全局键为空时从第一个非空
+  // 监视器桥接（老用户升级无缝；幂等）。需在任何 restoreState 发出前完成
+  provider.handleQuickCommandsScopeChange(true);
   context.subscriptions.push(provider);
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(SerialPanelProvider.viewType, provider, {
@@ -278,6 +288,11 @@ export function activate(context: vscode.ExtensionContext) {
         || event.affectsConfiguration('serialagent-plus.logRenderLines')
       ) {
         provider.handleLogBufferConfigChange();
+      }
+      if (
+        event.affectsConfiguration('serialagent-plus.quickCommandsScope')
+      ) {
+        provider.handleQuickCommandsScopeChange();
       }
       if (
         event.affectsConfiguration('serialagent-plus.collapseConfigOnConnect')

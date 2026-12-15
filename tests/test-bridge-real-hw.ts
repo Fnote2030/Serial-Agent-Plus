@@ -232,6 +232,7 @@ class SingleHost {
   deleteMonitor(): never { throw new Error('At least one monitor must remain'); }
   renameMonitor(): never { throw new Error('Rename not supported'); }
   updateMonitorConfig(_id: string, partial: Partial<SerialConfig>) { this.sm.updateSettings(partial); return this.sm.config; }
+    setGlobalLogBufferKB(kb: number) { return Promise.resolve(this.sm.updateSettings({ logBufferKB: kb })); }
   async connect(_id: string, config: SerialConfig) {
     const ok = await this.sm.connect(config);
     return ok ? { ok: true } : { ok: false, error: 'Failed to connect' };

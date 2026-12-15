@@ -373,8 +373,97 @@ describe('MonitorHost sequence send', () => {
     expect(writes).toEqual([Buffer.from('415C7242', 'hex').toString('utf8')]);
   });
 
-  it('keeps a running sequence alive when only comment/delay are edited', () => {
-    host.setSequences(monitorId, [
+  it('refreshMonitors syncs trigger rules edited in another window and cancels stale replies', () => {
+    // 两个窗口共享同一存储（模拟 globalState）：窗口 A 连接设备并配置规则，窗口 B 修改规则
+    const shared = createStorage();
+    const regA = new MonitorRegistry(shared);
+    const id = regA.create().id;
+    const hostA = new MonitorHost(regA, () => {});
+    const writesA = attachFakePort(hostA, id);
+    hostA.setTriggers(id, [{
+      id: 't1', enabled: true, hex: false, trigger: 'OLD', reply: 'old-reply', delayMs: 500, comment: '',
+    }]);
+
+    // 窗口 B（共享存储的另一个实例）修改同一监视器的规则
+    const hostB = new MonitorHost(new MonitorRegistry(shared), () => {});
+    hostB.setTriggers(id, [{
+      id: 't1', enabled: true, hex: false, trigger: 'NEW', reply: 'new-reply', delayMs: 0, comment: '',
+    }]);
+
+    // 窗口 A 聚焦：refreshMonitors 拉取最新规则，作废挂起的旧回复
+    expect(hostA.refreshMonitors()).toBe(true);
+
+    hostA.runtime(id)!.session.feed('OLD\r\n');
+    vi.advanceTimersByTime(600);
+    expect(writesA).not.toContain('old-reply');
+
+    hostA.runtime(id)!.session.feed('NEW\r\n');
+    vi.advanceTimersByTime(10);
+    expect(writesA).toContain('new-reply');
+    hostA.dispose();
+    hostB.dispose();
+  });
+
+  it('refreshMonitors stops a running sequence on a structural edit in another window', () => {
+    // 回归：另一窗口结构性修改顺序行（顺序号/HEX/数据/行数）时必须停止本窗运行中的
+    // 序列——循环模式下运行中的序列持启动时快照，不停止会按旧行无限发送；
+    // 注释/延时等非结构编辑不打断（与同窗 setSequences 语义一致）
+    const shared = createStorage();
+    const regA = new MonitorRegistry(shared);
+    const id = regA.create().id;
+    const hostA = new MonitorHost(regA, (e) => events.push(e));
+    const writesA = attachFakePort(hostA, id);
+    hostA.setSequences(id, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: '' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+    hostA.runSequence(id, true, true); // loop 开启：结构性修改后若不停将无限循环
+
+    // 窗口 B（共享存储的另一实例）结构性修改：删掉第 2 行
+    const hostB = new MonitorHost(new MonitorRegistry(shared), () => {});
+    hostB.setSequences(id, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: '' },
+    ]);
+
+    // 窗口 A 聚焦：刷新后运行中的序列被停止（有停止广播，不再发送）
+    const stoppedBefore = events.filter((e) => e.type === 'sequenceState' && !e.running).length;
+    expect(hostA.refreshMonitors()).toBe(true);
+    const stoppedAfter = events.filter((e) => e.type === 'sequenceState' && !e.running).length;
+    expect(stoppedAfter).toBe(stoppedBefore + 1);
+
+    vi.advanceTimersByTime(5000); // 远超所有行延时 + 轮次
+    expect(writesA.filter((w) => w === 'b')).toHaveLength(0); // 删除的行不再被发送
+    hostA.dispose();
+    hostB.dispose();
+  });
+
+  it('refreshMonitors keeps a running sequence alive on a non-structural edit in another window', () => {
+    const shared = createStorage();
+    const regA = new MonitorRegistry(shared);
+    const id = regA.create().id;
+    const hostA = new MonitorHost(regA, (e) => events.push(e));
+    const writesA = attachFakePort(hostA, id);
+    hostA.setSequences(id, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: '' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+    hostA.runSequence(id, true);
+
+    // 窗口 B 只改注释/延时（非结构变化）
+    const hostB = new MonitorHost(new MonitorRegistry(shared), () => {});
+    hostB.setSequences(id, [
+      { order: 1, hex: false, data: 'a', delayMs: 100, comment: 'edited' },
+      { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
+    ]);
+
+    hostA.refreshMonitors();
+    vi.advanceTimersByTime(100); // 第一行延时
+    expect(writesA).toContain('a'); // 运行未被打断，照常发送
+    hostA.dispose();
+    hostB.dispose();
+  });
+
+  it('keeps a running sequence alive when only comment/delay are edited', () => {    host.setSequences(monitorId, [
       { order: 1, hex: false, data: 'a', delayMs: 100, comment: 'first' },
       { order: 2, hex: false, data: 'b', delayMs: 100, comment: '' },
     ]);

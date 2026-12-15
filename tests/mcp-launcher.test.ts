@@ -76,6 +76,26 @@ describe('mcp.json inline bootstrap (path A, sync-safe)', () => {
     expect(entry.args[0]).toBe('-e');
   });
 
+  it('strips non-schema fields (startup_timeout_sec) from an otherwise-current entry', () => {
+    // 回归：旧版写入的条目带 Claude 系的 startup_timeout_sec（VS Code 规范外字段，
+    // 触发 schema 告警）。脚本相同但整条目比较不等 → 必须重写剔除，而不是跳过
+    const env = createEnv(JSON.stringify({
+      servers: {
+        'serialagent-plus': {
+          type: 'stdio',
+          command: 'node',
+          args: ['-e', buildBootstrapScript()],
+          startup_timeout_sec: 15,
+        },
+      },
+    }));
+    expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(true);
+    const entry = JSON.parse(env.read()).servers['serialagent-plus'];
+    expect(Object.keys(entry).sort()).toEqual(['args', 'command', 'type']);
+    // 迁移后幂等
+    expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(false);
+  });
+
   it('upgrades a stale bootstrap script (older extension build) to the current one', () => {
     // 回归：旧版扩展写入的启动器脚本（字典序排序、仅探测 .vscode）含特征串，
     // 旧的幂等判断（contains 前缀）会误判为最新而跳过——字节级比较必须迁移

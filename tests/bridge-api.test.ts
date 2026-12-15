@@ -135,6 +135,9 @@ class SingleMonitorHost {
     this.sm.updateSettings(partial as never);
     return this.sm.config;
   }
+  setGlobalLogBufferKB(kb: number) {
+    this.sm.updateSettings({ logBufferKB: kb } as never);
+  }
   async connect(_id: string, config: Parameters<MockSerialManager['connect']>[0]) {
     const ok = await this.sm.connect(config);
     return ok ? { ok: true } : { ok: false, error: 'Failed to connect' };
@@ -913,6 +916,10 @@ describe('Bridge Server API', () => {
 class FakeHost {
   private seq = 0;
   private monitors = new Map<string, { id: string; index: number; name: string }>();
+  /** 记录 host 收到的全局 logBufferKB 调用（断言全局语义用） */
+  readonly globalLogBufferCalls: number[] = [];
+  /** 记录 host 收到的 per-monitor 配置更新（断言不含全局字段用） */
+  readonly perMonitorUpdates: Array<Record<string, unknown>> = [];
   constructor(private readonly sm: MockSerialManager) {
     this.monitors.set('m1', { id: 'm1', index: 1, name: 'Serial Monitor1' });
   }
@@ -956,8 +963,13 @@ class FakeHost {
     return { ...m };
   }
   updateMonitorConfig(_id: string, partial: Partial<MockSerialManager['config']>) {
+    this.perMonitorUpdates.push({ ...partial });
     this.sm.updateSettings(partial as never);
     return this.sm.config;
+  }
+  setGlobalLogBufferKB(kb: number) {
+    this.globalLogBufferCalls.push(kb);
+    this.sm.updateSettings({ logBufferKB: kb } as never);
   }
   async connect(_id: string, config: Parameters<MockSerialManager['connect']>[0]) {
     const ok = await this.sm.connect(config);
@@ -1047,6 +1059,34 @@ describe('Bridge Server multi-monitor management (P3)', () => {
 
     const get = await req('GET', '/api/monitors/2/config');
     expect(get.data.config.rxIdleWrapMs).toBe(50);
+  });
+
+  it('M4b: logBufferKB is global — applied to all monitors, not persisted per-monitor', async () => {
+    // 回归：logBufferKB 曾按监视器持久化，切换监视器会让 webview 的全局渲染上限来回漂移；
+    // 现为全局设置（等同修改 serialagent-plus.logBufferKB），不入该监视器的持久化配置
+    const mixed = await req('POST', '/api/monitors/1/config', { lineEnding: 'lf', logBufferKB: 2048 });
+    expect(mixed.status).toBe(200);
+    // 响应配置反映两种更新（per-monitor 字段 + 全局生效后的 logBufferKB）
+    expect(mixed.data.config.lineEnding).toBe('lf');
+    expect(mixed.data.config.logBufferKB).toBe(2048);
+
+    // 全局字段走 host.setGlobalLogBufferKB（作用于所有监视器），不进 per-monitor 更新
+    expect(host.globalLogBufferCalls).toEqual([2048]);
+    expect(host.perMonitorUpdates.some((partial) => 'logBufferKB' in partial)).toBe(false);
+    expect(host.perMonitorUpdates.some((partial) => 'lineEnding' in partial)).toBe(true);
+
+    // 仅全局字段也合法（per-monitor partial 为空时不写该监视器配置）
+    const before = host.perMonitorUpdates.length;
+    const globalOnly = await req('POST', '/api/monitors/1/config', { logBufferKB: 4096 });
+    expect(globalOnly.status).toBe(200);
+    expect(globalOnly.data.config.logBufferKB).toBe(4096);
+    expect(host.globalLogBufferCalls).toEqual([2048, 4096]);
+    expect(host.perMonitorUpdates.length).toBe(before);
+
+    // 非法值 → 400
+    const invalid = await req('POST', '/api/monitors/1/config', { logBufferKB: 'big' });
+    expect(invalid.status).toBe(400);
+    expect(invalid.data.error.code).toBe('INVALID_ARGUMENT');
   });
 
   it('M5: delete removes the monitor; last one cannot be deleted', async () => {

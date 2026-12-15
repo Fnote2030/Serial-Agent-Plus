@@ -204,6 +204,31 @@ describe('MonitorRegistry persistence', () => {
     const reg2 = new MonitorRegistry(storage);
     expect(reg2.list()[0].quickCommands).toHaveLength(1);
   });
+
+  it('stores the shared (quickCommandsScope=shared) list independently of monitors', () => {
+    const storage = memoryStorage();
+    const reg = new MonitorRegistry(storage);
+    // 独立键：不触碰各监视器的列表，不触发 metas 事件
+    const events: string[] = [];
+    const reg2 = new MonitorRegistry(storage, { onMetasChanged: () => events.push('metas') });
+
+    const saved = reg2.setSharedQuickCommands([{ id: 's1', label: 'S', value: 'AT', hexSend: true }]);
+    expect(saved).toEqual([{ id: 's1', label: 'S', value: 'AT', hexSend: true }]);
+
+    expect(reg2.getSharedQuickCommands()).toEqual([{ id: 's1', label: 'S', value: 'AT', hexSend: true }]);
+    // 各监视器列表不受影响；无 metas 广播（非监视器结构变化）
+    expect(reg2.list()[0].quickCommands).toEqual([]);
+    expect(events).toEqual([]);
+
+    // 规整：条数上限 12、脏数据剔除
+    const overflow = Array.from({ length: 15 }, (_, i) => ({ id: `c${i}`, label: `L${i}`, value: `v${i}` }));
+    expect(reg2.setSharedQuickCommands([...overflow, { label: 'no-id', value: 'x' }])).toHaveLength(12);
+    expect(reg2.getSharedQuickCommands()[0]).toMatchObject({ id: 'c0' });
+
+    // 另一注册表实例（同存储）读到同一份：多窗口共用一致
+    expect(new MonitorRegistry(storage).getSharedQuickCommands()).toHaveLength(12);
+    void reg;
+  });
 });
 
 describe('multi-window registry coexistence (merge-on-save + tombstones + refresh)', () => {

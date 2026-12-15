@@ -25,6 +25,8 @@ describe('README step-2 config matches the bootstrapped entry', () => {
       expect(written.type).toBe('stdio');
       expect(written.command).toBe('node');
       expect(written.args[1]).toBe(documentedScript);
+      // 仅 VS Code mcp.json 规范内字段：规范外字段（如 startup_timeout_sec）会导致校验告警
+      expect(Object.keys(written).sort()).toEqual(['args', 'command', 'type']);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }

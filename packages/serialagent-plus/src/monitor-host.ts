@@ -84,6 +84,8 @@ function unescapeSendText(text: string): string {
 export class MonitorHost implements vscode.Disposable {
   private readonly _runtimes = new Map<string, MonitorRuntime>();
   private readonly _sessions = new Map<string, TerminalSession>();
+  /** 共用快捷指令的最近已知值（跨窗口变更检测用，见 hasSharedQuickCommandsChanged） */
+  private _sharedQuickCommandsCache: QuickCommand[] = [];
 
   constructor(
     private readonly _registry: MonitorRegistry,
@@ -177,6 +179,35 @@ export class MonitorHost implements vscode.Disposable {
   }
 
   /**
+   * 更新全局日志缓冲上限（serialagent-plus.logBufferKB 的运行时生效入口）：
+   * 作用于所有监视器的 manager（钳制 1..10240KB），并广播 logBuffer 事件
+   * （provider 收到后裁剪回放环并推送 webview）。工作区设置变更与 MCP 的
+   * update_monitor_config(logBufferKB) 都走这里——该字段是全局设置，不是
+   * 按监视器的配置。
+   */
+  updateLogBufferKB(kb: number): void {
+    const clamped = Math.max(1, Math.min(10240, Math.floor(kb) || 1024));
+    for (const rt of this._runtimes.values()) {
+      rt.manager.updateSettings({ logBufferKB: clamped });
+    }
+    this._onEvent({ type: 'logBuffer', kb: clamped });
+  }
+
+  /**
+   * 全局日志缓冲上限（含持久化）：MCP update_monitor_config(logBufferKB) 的入口。
+   * 与工作区设置完全等效——写入 serialagent-plus.logBufferKB 配置（跨会话稳定，
+   * 不会在下次打开面板时被 _initializeView 按工作区值重置），再运行时应用。
+   */
+  async setGlobalLogBufferKB(kb: number): Promise<void> {
+    const clamped = Math.max(1, Math.min(10240, Math.floor(kb) || 1024));
+    await vscode.workspace.getConfiguration('serialagent-plus')
+      .update('logBufferKB', clamped, vscode.ConfigurationTarget.Global);
+    // 配置更新会触发 onDidChangeConfiguration → handleLogBufferConfigChange，
+    // 但为防事件丢失/去抖，仍直接应用一次（幂等）
+    this.updateLogBufferKB(clamped);
+  }
+
+  /**
    * 多窗口同步：从共享存储刷新监视器（窗口聚焦时由扩展调用）。
    * 其他窗口的增删/重命名即时可见；运行时随之补建/清理
    * （清理与 deleteMonitor 同语义：静默断开 + 停周期/触发/序列）。
@@ -195,7 +226,26 @@ export class MonitorHost implements vscode.Disposable {
         this._runtimes.delete(id);
       } else {
         // 元数据对象换新引用（名称/序号以最新存储为准）；连接与显示设置仍由本窗运行时持有
-        rt.meta = this._registry.get(id) ?? rt.meta;
+        const fresh = this._registry.get(id);
+        if (fresh && fresh !== rt.meta) {
+          rt.meta = fresh;
+          // 另一窗口可能修改了触发/顺序规则：同步运行时副本，保持匹配引擎与存储一致。
+          // 触发规则变化时作废挂起的旧回复定时（与 setTriggers 语义一致）；
+          // 顺序规则结构性变化（顺序号/HEX/数据/行数——与 setSequences 的判定一致）时
+          // 停止运行中的序列：循环模式下运行中的序列持有启动时的行快照，不停止会
+          // 按已删除的旧行无限发送，与面板显示的新行不一致
+          if (JSON.stringify(fresh.triggers) !== JSON.stringify(rt.triggers)) {
+            this._clearTriggerTimers(rt);
+            rt.triggers = fresh.triggers.map((rule) => ({ ...rule }));
+          }
+          if (JSON.stringify(fresh.sequences) !== JSON.stringify(rt.sequences)) {
+            const shape = (rows: SequenceRow[]) => JSON.stringify(rows.map(({ order, hex, data }) => ({ order, hex, data })));
+            if (shape(fresh.sequences) !== shape(rt.sequences)) {
+              this._stopSequence(rt, id);
+            }
+            rt.sequences = fresh.sequences.map((row) => ({ ...row }));
+          }
+        }
       }
     }
     for (const meta of metas) {
@@ -472,6 +522,29 @@ export class MonitorHost implements vscode.Disposable {
     return this._registry.updateQuickCommands(id, commands as QuickCommand[]);
   }
 
+  /** 读取全局（共用）快捷指令（quickCommandsScope=shared 的数据源） */
+  getSharedQuickCommands(): QuickCommand[] {
+    return this._registry.getSharedQuickCommands();
+  }
+
+  /**
+   * 共用快捷指令跨窗口同步检测：对比内存副本与共享存储（他窗写过的最新值）。
+   * 返回 true 表示他窗修改过（调用方应把新列表广播给本窗 webview）。
+   * 调用时机：窗口聚焦（refreshMonitors 之后——监视器无变化时它会提前返回，
+   * shared 键的变化需要独立检测）。
+   */
+  hasSharedQuickCommandsChanged(): boolean {
+    const stored = this._registry.getSharedQuickCommands();
+    const changed = JSON.stringify(stored) !== JSON.stringify(this._sharedQuickCommandsCache);
+    this._sharedQuickCommandsCache = stored.map((command) => ({ ...command }));
+    return changed;
+  }
+
+  /** 更新全局（共用）快捷指令：写注册表（持久化）并返回规整后的列表 */
+  setSharedQuickCommands(commands: unknown[]): QuickCommand[] {
+    return this._registry.setSharedQuickCommands(commands as QuickCommand[]);
+  }
+
   /** 更新顺序发送行：写注册表（持久化）+ 同步运行时副本；结构变化时停止运行中的序列 */
   setSequences(id: string, rows: SequenceRow[]): { rows: SequenceRow[]; structuralChange: boolean } {
     const rt = this._runtimes.get(id);
@@ -645,6 +718,7 @@ export type MonitorHostEvent =
   | { type: 'clearScreen'; monitorId: string }
   | { type: 'terminalConnectRequest'; monitorId: string }
   | { type: 'periodicState'; monitorId: string; enabled: boolean; intervalMs: number }
+  | { type: 'logBuffer'; kb: number }
   | {
       type: 'periodicTick'; monitorId: string; text: string; payload: string; hexSend: boolean; echo: boolean;
     }

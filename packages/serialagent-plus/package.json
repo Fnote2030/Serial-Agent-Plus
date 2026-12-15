@@ -220,6 +220,16 @@
           "scope": "machine",
           "markdownDescription": "Bridge token 的生命周期。 · Lifetime of the Bridge token.\n\n- `bridge-session`（默认）：每次 Bridge 启动轮换——stdio 启动器无需任何配置变更；HTTP MCP 需要更新 header。\n- `vscode-session`：VS Code 窗口内稳定。\n- `persistent`：按机器+端口持久化，HTTP mcp.json 完全静态（多机 sync 安全，各设备 token 独立）。\n\n更改后需重启 VS Code。 · Restart VS Code after changing."
         },
+        "serialagent-plus.quickCommandsScope": {
+          "type": "string",
+          "default": "shared",
+          "enum": ["shared", "per-monitor"],
+          "enumDescriptions": [
+            "所有监视器共用同一份快捷指令：任一监视器里的编辑对全部生效。 · All monitors share one quick-command list; edits anywhere apply everywhere.",
+            "每个监视器独立维护自己的快捷指令。 · Each monitor keeps its own quick-command list."
+          ],
+          "markdownDescription": "快捷指令的维护模式。切换模式时已有指令会自动桥接（shared→per-monitor 会把共用列表复制进各监视器，per-monitor→shared 会取第一个非空监视器的列表作为共用列表）。 · How quick commands are maintained. Existing commands are carried over when you switch modes.\n\n- `shared`（默认）：所有监视器共用一份，任一处的编辑对全部生效。\n- `per-monitor`：每个监视器独立维护。"
+        },
         "serialagent-plus.language": {
           "type": "string",
           "default": "auto",

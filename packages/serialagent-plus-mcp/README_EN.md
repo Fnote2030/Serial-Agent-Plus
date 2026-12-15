@@ -67,8 +67,7 @@ Client config example:
 {
   "type": "stdio",
   "command": "npx",
-  "args": ["-y", "@fnote2030/serialagent-plus-mcp"],
-  "startup_timeout_sec": 15
+  "args": ["-y", "@fnote2030/serialagent-plus-mcp"]
 }
 ```
 

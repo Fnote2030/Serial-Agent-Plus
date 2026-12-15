@@ -102,11 +102,12 @@ export function getUserMcpJsonPath(homeDir: string = os.homedir(), userDir?: str
  */
 export function ensureMcpJsonBootstrap(deps: McpJsonDeps, homeDir: string = os.homedir()): boolean {
   const filePath = getUserMcpJsonPath(homeDir, deps.userDir);
+  // 仅 VS Code mcp.json 规范内的字段（type/command/args/env/envFile/cwd）；
+  // 规范外字段（如 Claude 系的 startup_timeout_sec）会被 VS Code 校验告警
   const entry = {
     type: 'stdio',
     command: 'node',
     args: ['-e', buildBootstrapScript()],
-    startup_timeout_sec: 15,
   };
 
   let file: any;
@@ -124,15 +125,10 @@ export function ensureMcpJsonBootstrap(deps: McpJsonDeps, homeDir: string = os.h
   const servers = (file.servers && typeof file.servers === 'object' ? file.servers : {}) as Record<string, any>;
   const existing = servers[SERVER_KEY];
 
-  // 幂等：条目与本方案当前形态完全一致（脚本逐字节相等）则不动。
-  // 字节级比较保证旧版本写入的启动器脚本（字典序排序/单扩展根等旧形态）
-  // 在扩展升级后被迁移为当前脚本，而不是被"含特征串即跳过"误判为最新
-  const args = Array.isArray(existing?.args) ? existing.args : [];
-  const isAlreadyBootstrapped = existing?.type === 'stdio'
-    && existing?.command === 'node'
-    && args.length === 2
-    && args[0] === '-e'
-    && args[1] === entry.args[1];
+  // 幂等：条目与本方案当前形态完全一致（脚本逐字节相等 + 无规范外字段）则不动。
+  // 整条目比较保证旧版本写入的形态（旧启动器脚本、startup_timeout_sec 等规范外字段）
+  // 在扩展升级后被重写为当前形态，而不是被误判为最新
+  const isAlreadyBootstrapped = JSON.stringify(existing) === JSON.stringify(entry);
   if (isAlreadyBootstrapped) {
     return false;
   }

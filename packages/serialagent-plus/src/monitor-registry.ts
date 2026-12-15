@@ -81,6 +81,8 @@ const LEGACY_CONFIG_KEY = 'serialConfig';
 const LEGACY_SEND_HISTORY_KEY = 'sendHistory';
 /** 旧全局快捷指令键（多监视器共用一份），迁移入各监视器后删除 */
 const LEGACY_QUICK_COMMANDS_KEY = 'quickCommands';
+/** shared 模式的全局快捷指令键（quickCommandsScope=shared 时所有监视器共用） */
+const SHARED_QUICK_COMMANDS_KEY = 'sharedQuickCommands';
 /**
  * 多窗口删除墓碑：本窗口删除的监视器 id + 时间戳。
  * 其他窗口可能持有含该监视器的陈旧内存副本（保存时会整体写回），墓碑让
@@ -317,6 +319,19 @@ export class MonitorRegistry {
     return meta.quickCommands.map((command) => ({ ...command }));
   }
 
+  /** 读取全局（共用）快捷指令（quickCommandsScope=shared 模式的数据源） */
+  getSharedQuickCommands(): QuickCommand[] {
+    const saved = normalizeQuickCommands(this._storage.get<unknown>(SHARED_QUICK_COMMANDS_KEY, []));
+    return saved.map((command) => ({ ...command }));
+  }
+
+  /** 更新全局（共用）快捷指令并持久化（最多 12 条，字段已规整） */
+  setSharedQuickCommands(commands: QuickCommand[]): QuickCommand[] {
+    const saved = normalizeQuickCommands(commands);
+    void this._storage.update(SHARED_QUICK_COMMANDS_KEY, saved);
+    return saved.map((command) => ({ ...command }));
+  }
+
   /** 标题展示格式：1=Serial Monitor1 */
   static displayLabel(meta: MonitorMeta): string {
     return `${meta.index}=${meta.name}`;
@@ -383,7 +398,9 @@ export class MonitorRegistry {
       .filter((m) => m && m.id && typeof m.index === 'number' && typeof m.name === 'string')
       .map((m) => ({
         ...m,
-        config: { ...DEFAULT_CONFIG, ...(m.config ?? {}) },
+        // logBufferKB 是全局设置：忽略旧版 per-monitor 落盘值（占位默认值，
+        // 实际生效值由 host.updateLogBufferKB 按工作区设置统一应用）
+        config: { ...DEFAULT_CONFIG, ...(m.config ?? {}), logBufferKB: DEFAULT_CONFIG.logBufferKB },
         sendHistory: Array.isArray(m.sendHistory) ? m.sendHistory : [],
         triggers: normalizeTriggerRules(m.triggers),
         sequences: normalizeSequenceRows(m.sequences),
@@ -466,7 +483,8 @@ export class MonitorRegistry {
       id: crypto.randomUUID(),
       index: 1,
       name: defaultName(1),
-      config: { ...DEFAULT_CONFIG, ...(legacy ?? {}) },
+      // logBufferKB 同上：全局设置，占位默认值
+      config: { ...DEFAULT_CONFIG, ...(legacy ?? {}), logBufferKB: DEFAULT_CONFIG.logBufferKB },
       sendHistory: Array.isArray(legacyHistory) ? legacyHistory.slice(-50) : [],
       triggers: [],
       sequences: [],
