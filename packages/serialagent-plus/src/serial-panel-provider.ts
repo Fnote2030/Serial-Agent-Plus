@@ -807,7 +807,11 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     const send = (message: Record<string, unknown>) => { void webview.postMessage(message); };
 
     send({ type: 'language', language: this._effectiveLanguage() });
-    void this.refreshPortList({ forceFull: true, silent: true, target: webview });
+    // 端口列表：走 refreshOnce（30 秒元数据缓存 + in-flight 去重）。
+    // 不再用 forceFull：Windows 全量扫描要起 PowerShell（~1.4s），每次打开
+    // 面板都强制冷扫是首次打开"卡顿感"的主要来源之一；可见性变化触发的
+    // onVisibilityChange 已在需要时做全量扫描（去重锁保证合并）
+    void this.refreshPortList({ silent: true, target: webview });
 
     // 监视器列表 + 各自配置与发送历史（webview 按 monitorId 分桶恢复）
     const monitors = this._host.list().map((info) => {
