@@ -3,7 +3,7 @@ import { ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { buildBootstrapScript, ensureMcpJsonBootstrap, getUserMcpJsonPath } from '../packages/serialagent-plus/src/mcp-launcher';
+import { buildBootstrapScript, ensureMcpJsonBootstrap, getUserMcpJsonPath, isVersionAtLeast } from '../packages/serialagent-plus/src/mcp-launcher';
 
 /** 在伪 VS Code 扩展目录下安装一个真实可 require 的 dist/mcp-server.js（极小桩：打印标记并退出） */
 function installFakeExtension(fakeRoot: string, version = '9.9.9', variant = '.vscode'): string {
@@ -34,15 +34,15 @@ function createEnv(mcpContent?: string) {
   fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
   if (mcpContent !== undefined) { fs.writeFileSync(mcpPath, mcpContent, 'utf8'); }
   const lines: string[] = [];
+  const state = new Map<string, unknown>();
   const deps = {
     homeDir: home,
-    globalState: {
-      get: (key: string, defaultValue?: unknown) => (state.has(key) ? state.get(key) : defaultValue),
+    state: {
+      get: <T,>(key: string, defaultValue: T): T => (state.has(key) ? (state.get(key) as T) : defaultValue),
       update: (key: string, value: unknown) => { state.set(key, value); },
     },
     logger: { appendLine: (message: string) => { lines.push(message); } },
   };
-  const state = new Map<string, unknown>();
   const read = () => fs.readFileSync(mcpPath, 'utf8');
   return { home, deps, read, lines, state };
 }
@@ -94,6 +94,58 @@ describe('mcp.json inline bootstrap (path A, sync-safe)', () => {
     expect(Object.keys(entry).sort()).toEqual(['args', 'command', 'type']);
     // 迁移后幂等
     expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(false);
+  });
+
+  it('does not write back once the entry was removed (user deletion / editor migration)', () => {
+    // VS Code 1.151+ 的 MCP 管理会把文件式配置"迁移"到托管位置，旧文件条目消失；
+    // 一次性写入标记保证我们不再注入，避免每次启动产生重复条目
+    const env = createEnv();
+    expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(true);
+    expect(env.state.get('mcpAutoConfigWritten')).toBe(true);
+
+    // 模拟迁移：条目从文件中消失
+    env.deps.state.update('x', undefined); // state 仍保持已写标记
+    fs.writeFileSync(getUserMcpJsonPath(env.home), JSON.stringify({ servers: {} }), 'utf8');
+    expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(false);
+    expect(JSON.parse(env.read()).servers['serialagent-plus']).toBeUndefined();
+    // 反复激活也不写回
+    expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(false);
+    expect(JSON.parse(env.read()).servers['serialagent-plus']).toBeUndefined();
+  });
+
+  it('always writes back on VS Code versions without the managed migration (self-heal)', () => {
+    // 低于 1.148 的版本没有托管迁移：条目缺失一律写回（用户明确要求的行为）
+    const env = createEnv();
+    expect(ensureMcpJsonBootstrap({ ...env.deps, vscodeVersion: '1.140.0' }, env.home)).toBe(true);
+    expect(env.state.get('mcpAutoConfigWritten')).toBe(true);
+
+    fs.writeFileSync(getUserMcpJsonPath(env.home), JSON.stringify({ servers: {} }), 'utf8');
+    expect(ensureMcpJsonBootstrap({ ...env.deps, vscodeVersion: '1.140.0' }, env.home)).toBe(true);
+    expect(JSON.parse(env.read()).servers['serialagent-plus'].type).toBe('stdio');
+    // 边界版本（恰好等于阈值）仍按可迁移规则：不写回
+    fs.writeFileSync(getUserMcpJsonPath(env.home), JSON.stringify({ servers: {} }), 'utf8');
+    expect(ensureMcpJsonBootstrap({ ...env.deps, vscodeVersion: '1.148.0' }, env.home)).toBe(false);
+  });
+
+  it('compares versions numerically (dictionary order would misjudge 1.0.10)', () => {
+    expect(isVersionAtLeast('1.151.0')).toBe(true);
+    expect(isVersionAtLeast('1.148.0')).toBe(true); // 边界：恰好等于阈值
+    expect(isVersionAtLeast('1.147.9')).toBe(false);
+    expect(isVersionAtLeast('1.9.9')).toBe(false);
+    expect(isVersionAtLeast('2.0.0')).toBe(true);
+    expect(isVersionAtLeast('1.148.1-insider')).toBe(true); // parseInt 截断非数字后缀
+  });
+
+  it('still upgrades a stale entry in place even when the written flag is set', () => {
+    // 条目还在文件里（只是旧脚本）：原地升级不受一次性标记影响
+    const env = createEnv();
+    expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(true);
+    const stale = JSON.parse(env.read());
+    stale.servers['serialagent-plus'].args[1] = 'OUTDATED_SCRIPT';
+    fs.writeFileSync(getUserMcpJsonPath(env.home), JSON.stringify(stale), 'utf8');
+
+    expect(ensureMcpJsonBootstrap(env.deps, env.home)).toBe(true);
+    expect(JSON.parse(env.read()).servers['serialagent-plus'].args[1]).toBe(buildBootstrapScript());
   });
 
   it('upgrades a stale bootstrap script (older extension build) to the current one', () => {

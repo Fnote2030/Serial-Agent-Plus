@@ -17,7 +17,9 @@ export interface MonitorRuntime {
   manager: SerialManager;
   session: TerminalSession;
   pendingTerminalBytes: string | null;
-  /** HEX 显示模式：已下发但尚未被空闲换行提交的接收增量（不进终端实时行） */
+  /** HEX 显示模式：已下发但尚未被空闲换行提交的接收增量分片（不进终端实时行；提交时一次 join） */
+  hexLogPendingChunks: string[];
+  /** 当前待提交增量拼成的文本（只读视图；写入时整体替换分片） */
   hexLogPending: string;
   /** 触发发送规则（与注册表 meta.triggers 同步的运行时副本） */
   triggers: TriggerRule[];
@@ -334,12 +336,18 @@ export class MonitorHost implements vscode.Disposable {
       onCounterUpdate: (rx, tx) => { this._onEvent({ type: 'counters', monitorId: meta.id, rx, tx }); },
     });
     manager.updateSettings(meta.config);
+    const hexLogPendingChunks: string[] = [];
     this._runtimes.set(meta.id, {
       meta,
       manager,
       session,
       pendingTerminalBytes: null,
-      hexLogPending: '',
+      hexLogPendingChunks,
+      get hexLogPending(): string { return hexLogPendingChunks.join(''); },
+      set hexLogPending(value: string) {
+        hexLogPendingChunks.length = 0;
+        if (value) { hexLogPendingChunks.push(value); }
+      },
       triggers: meta.triggers.map((rule) => ({ ...rule })),
       sequences: meta.sequences.map((row) => ({ ...row })),
       triggerTimers: new Map(),
@@ -422,7 +430,10 @@ export class MonitorHost implements vscode.Disposable {
     const { text, payload, hexSend, echo } = rt.periodic;
     if (!text.trim()) { return; } // 空草稿：跳过本拍（与旧行为一致）
     void rt.manager.send(payload, hexSend, rt.manager.config.lineEnding);
-    this._onEvent({ type: 'periodicTick', monitorId: id, text, payload, hexSend, echo });
+    // 回显时间戳在发送时刻由宿主统一打点（周期发送后台运行时尤其重要：
+    // 消息跨进程到 webview 再取时钟会晚几毫秒）
+    const tsPrefix = rt.manager.config.showTimestamp ? `${this._logTimestamp()} ` : '';
+    this._onEvent({ type: 'periodicTick', monitorId: id, text, payload, hexSend, echo, tsPrefix });
   }
 
   private _stopPeriodic(rt: MonitorRuntime): void {
@@ -502,8 +513,17 @@ export class MonitorHost implements vscode.Disposable {
     const rt = this._runtimes.get(id);
     if (!rt || !rt.manager.isConnected) { return; }
     void rt.manager.send(hex ? data : unescapeSendText(data), hex, rt.manager.config.lineEnding);
-    const body = hex ? `${label} HEX>> ${normalizeHexInput(data)}` : `${label}>> ${data}`;
-    this._onEvent({ type: 'logLines', monitorId: id, lines: [body], kind: 'echo' });
+    // 回显时间戳在发送时刻由宿主统一打点（与接收行同源），webview 不再本地取时钟
+    const showTimestamp = rt.manager.config.showTimestamp;
+    const tsPrefix = showTimestamp ? `${this._logTimestamp()} ` : '';
+    const body = hex ? `${tsPrefix}${label} HEX>> ${normalizeHexInput(data)}` : `${tsPrefix}${label}>> ${data}`;
+    this._onEvent({
+      type: 'logLines',
+      monitorId: id,
+      lines: [body],
+      kind: 'echo',
+      ...(showTimestamp ? { timestamped: true } : {}),
+    });
   }
 
   /** 发送触发回复并回显（TRIGGER>> / TRIGGER HEX>>，与手动/周期 TX>> 区分） */
@@ -649,13 +669,28 @@ export class MonitorHost implements vscode.Disposable {
     void rt.manager.send(bytes, false, 'none');
   }
 
+  /** 回显/日志行时间戳前缀（宿主统一打点：与 provider 显示环/自动保存同格式同源） */
+  private _logTimestamp(): string {
+    const now = new Date();
+    return `[${now.toTimeString().split(' ')[0]}.${String(now.getMilliseconds()).padStart(3, '0')}]`;
+  }
+
   private _onManagerLog(id: string, text: string): void {
     const rt = this._runtimes.get(id);
     if (!rt) { return; }
     if (/MCP TX(?: HEX)?>> /.test(text)) {
       // MCP 发送回显：直接作为 echo 日志行，不进终端行模拟
       const cleaned = text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').replace(/\n$/, '');
-      this._onEvent({ type: 'logLines', monitorId: id, lines: [cleaned], kind: 'echo' });
+      // 时间戳在宿主侧统一打点（与接收行/其他回显同源）
+      const showTimestamp = rt.manager.config.showTimestamp;
+      const tsPrefix = showTimestamp ? `${this._logTimestamp()} ` : '';
+      this._onEvent({
+        type: 'logLines',
+        monitorId: id,
+        lines: [`${tsPrefix}${cleaned}`],
+        kind: 'echo',
+        ...(showTimestamp ? { timestamped: true } : {}),
+      });
       return;
     }
     if (rt.manager.config.hexMode) {
@@ -677,9 +712,10 @@ export class MonitorHost implements vscode.Disposable {
    * 只发一个 '\n'，据此冲刷成一条完整日志行（与 MCP 日志缓冲同一行边界）。
    */
   private _feedHexLog(rt: MonitorRuntime, id: string, text: string): void {
+    const chunks = rt.hexLogPendingChunks;
     if (text === '\n') {
-      const line = rt.hexLogPending;
-      rt.hexLogPending = '';
+      const line = chunks.join('');
+      chunks.length = 0;
       if (line) {
         this._onEvent({ type: 'logLines', monitorId: id, lines: [line], kind: 'text' });
         // 接收行触发匹配（HEX 显示模式：行内容为 hex 字节文本）
@@ -690,8 +726,8 @@ export class MonitorHost implements vscode.Disposable {
     if (text.endsWith('\n')) {
       // 完整消息行（警告 / 重连提示等）：先冲刷未提交的 HEX 行，再提交该行。
       // 个别消息自带结尾 \n（如重连提示），可能产生多条行/空行，按行拆分提交
-      const pending = rt.hexLogPending;
-      rt.hexLogPending = '';
+      const pending = chunks.join('');
+      chunks.length = 0;
       const lines: string[] = [];
       if (pending) { lines.push(pending); }
       for (const segment of text.replace(/\n+$/, '').split('\n')) {
@@ -700,7 +736,7 @@ export class MonitorHost implements vscode.Disposable {
       this._onEvent({ type: 'logLines', monitorId: id, lines, kind: 'text' });
       return;
     }
-    rt.hexLogPending += text;
+    chunks.push(text);
   }
 
   private _emitMetas(): void {
@@ -711,7 +747,7 @@ export class MonitorHost implements vscode.Disposable {
 export type MonitorHostEvent =
   | { type: 'metas'; monitors: MonitorViewInfo[] }
   | { type: 'status'; monitorId: string; connected: boolean; port: string; baudRate: number }
-  | { type: 'logLines'; monitorId: string; lines: string[]; kind: 'text' | 'echo' }
+  | { type: 'logLines'; monitorId: string; lines: string[]; kind: 'text' | 'echo'; timestamped?: boolean }
   | { type: 'terminalState'; monitorId: string; state: ReturnType<TerminalSession['snapshot']> }
   | { type: 'counters'; monitorId: string; rx: number; tx: number }
   | { type: 'error'; monitorId: string; message: string }
@@ -720,6 +756,6 @@ export type MonitorHostEvent =
   | { type: 'periodicState'; monitorId: string; enabled: boolean; intervalMs: number }
   | { type: 'logBuffer'; kb: number }
   | {
-      type: 'periodicTick'; monitorId: string; text: string; payload: string; hexSend: boolean; echo: boolean;
+      type: 'periodicTick'; monitorId: string; text: string; payload: string; hexSend: boolean; echo: boolean; tsPrefix: string;
     }
   | { type: 'sequenceState'; monitorId: string; running: boolean };

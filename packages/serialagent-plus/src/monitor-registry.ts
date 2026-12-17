@@ -200,7 +200,13 @@ export class MonitorRegistry {
       throw new Error(`Monitor limit reached (${MAX_MONITORS})`);
     }
     const index = this._smallestFreeIndex();
-    let finalName = (name ?? '').trim() || this._smallestFreeDefaultName();
+    // 默认名跟随分配的序号（Serial Monitor{index}）：序号与名字保持对应，
+    // 重建/删除后不再出现"1=Serial Monitor2"这类错位（名字被其他监视器
+    // 占用时按序号顺延，仍保证唯一）
+    let finalName = (name ?? '').trim() || defaultName(index);
+    if (this._nameTaken(finalName)) {
+      finalName = this._smallestFreeDefaultName();
+    }
     if (this._nameTaken(finalName)) {
       throw new Error(`Name already in use: ${finalName}`);
     }

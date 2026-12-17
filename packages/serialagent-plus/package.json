@@ -2,7 +2,7 @@
   "name": "serialagent-plus",
   "displayName": "Serial Agent Plus",
   "description": "Serial monitor and MCP bridge for embedded debugging in VS Code. Unofficial fork of Rance-OwO/Serial-Agent focused on enhanced serial features.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "Fnote2030",
   "author": "Fnote2030",
   "license": "MIT",
@@ -38,7 +38,8 @@
     }
   },
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onWebviewPanel:serialagent-plus.serialPanel.tab"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -63,28 +64,28 @@
     "commands": [
       {
         "command": "serialagent-plus.refreshPorts",
-        "title": "Refresh Serial Ports",
+        "title": "Refresh Serial Ports 刷新串口列表",
         "category": "Serial Agent Plus",
         "icon": "$(refresh)"
       },
       {
         "command": "serialagent-plus.disconnect",
-        "title": "Disconnect Serial Port",
+        "title": "Disconnect Serial Port 断开串口",
         "category": "Serial Agent Plus"
       },
       {
         "command": "serialagent-plus.clearLog",
-        "title": "Clear Serial Log",
+        "title": "Clear Serial Log 清空日志",
         "category": "Serial Agent Plus"
       },
       {
         "command": "serialagent-plus.toggleConnection",
-        "title": "Toggle Serial Connection",
+        "title": "Toggle Serial Connection 连接/断开",
         "category": "Serial Agent Plus"
       },
       {
         "command": "serialagent-plus.toggleBridge",
-        "title": "Toggle MCP Bridge Server",
+        "title": "Toggle MCP Bridge Server 启停 Bridge",
         "category": "Serial Agent Plus"
       },
       {
@@ -92,6 +93,12 @@
         "title": "Select Serial Monitor...",
         "category": "Serial Agent Plus",
         "icon": "$(circuit-board)"
+      },
+      {
+        "command": "serialagent-plus.createMonitorInEditor",
+        "title": "New Serial Monitor",
+        "category": "Serial Agent Plus",
+        "icon": "$(add)"
       },
       {
         "command": "serialagent-plus.openMonitor1",
@@ -145,7 +152,169 @@
       },
       {
         "command": "serialagent-plus.addMonitor",
-        "title": "Add Serial Monitor",
+        "title": "Add Serial Monitor 新增监视器",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openInTabZh",
+        "title": "选择监视器...",
+        "category": "Serial Agent Plus",
+        "icon": "$(circuit-board)"
+      },
+      {
+        "command": "serialagent-plus.createMonitorInEditorZh",
+        "title": "新增监视器",
+        "category": "Serial Agent Plus",
+        "icon": "$(add)"
+      },
+      {
+        "command": "serialagent-plus.openMonitor1Zh",
+        "title": "监视器 1",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor2Zh",
+        "title": "监视器 2",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor3Zh",
+        "title": "监视器 3",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor4Zh",
+        "title": "监视器 4",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor5Zh",
+        "title": "监视器 5",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor6Zh",
+        "title": "监视器 6",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor7Zh",
+        "title": "监视器 7",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor8Zh",
+        "title": "监视器 8",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor9Zh",
+        "title": "监视器 9",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor10Zh",
+        "title": "监视器 10",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor1Open",
+        "title": "Monitor 1 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor2Open",
+        "title": "Monitor 2 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor3Open",
+        "title": "Monitor 3 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor4Open",
+        "title": "Monitor 4 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor5Open",
+        "title": "Monitor 5 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor6Open",
+        "title": "Monitor 6 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor7Open",
+        "title": "Monitor 7 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor8Open",
+        "title": "Monitor 8 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor9Open",
+        "title": "Monitor 9 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor10Open",
+        "title": "Monitor 10 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor1ZhOpen",
+        "title": "监视器 1 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor2ZhOpen",
+        "title": "监视器 2 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor3ZhOpen",
+        "title": "监视器 3 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor4ZhOpen",
+        "title": "监视器 4 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor5ZhOpen",
+        "title": "监视器 5 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor6ZhOpen",
+        "title": "监视器 6 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor7ZhOpen",
+        "title": "监视器 7 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor8ZhOpen",
+        "title": "监视器 8 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor9ZhOpen",
+        "title": "监视器 9 ✓",
+        "category": "Serial Agent Plus"
+      },
+      {
+        "command": "serialagent-plus.openMonitor10ZhOpen",
+        "title": "监视器 10 ✓",
         "category": "Serial Agent Plus"
       }
     ],
@@ -187,12 +356,15 @@
           "minimum": 0,
           "maximum": 100000,
           "scope": "window",
-          "markdownDescription": "日志区以 DOM 节点保留的最大行数（防止一次性重建数千行导致界面卡顿）。`0` 表示渲染日志缓冲内保留的全部行——与复制/保存的数据一致，但超大日志时可能卡顿。默认 1000。\n\nMaximum number of log lines kept as DOM nodes in the log area (protects the UI from rebuilding thousands of lines at once). `0` renders every line still kept in the log buffer — identical to the Copy/Save data, but may slow the panel down with very large logs. Default 1000."
+          "markdownDescription": "日志区以 DOM 节点保留的最大行数（防止一次性重建数千行导致界面卡顿）。`0` 表示渲染日志缓冲内保留的全部行——与复制/保存「日志区」的数据一致（主键和「全部日志数据」仍始终处理整个日志缓冲），但超大日志时可能卡顿。默认 1000。\n\nMaximum number of log lines kept as DOM nodes in the log area (protects the UI from rebuilding thousands of lines at once). `0` renders every line still kept in the log buffer — identical to the Copy/Save \"log area\" data (the main button and \"all log data\" still always use the whole log buffer), but may slow the panel down with very large logs. Default 1000."
         },
         "serialagent-plus.monitorOpenTarget": {
           "type": "string",
           "default": "active",
-          "enum": ["active", "beside"],
+          "enum": [
+            "active",
+            "beside"
+          ],
           "enumDescriptions": [
             "Active：复用当前编辑器组 / Active: reuse the current editor group",
             "Beside：在右侧新建编辑器组 / Beside: open a new editor group to the right"
@@ -211,7 +383,11 @@
         "serialagent-plus.bridgeTokenLifetime": {
           "type": "string",
           "default": "bridge-session",
-          "enum": ["bridge-session", "vscode-session", "persistent"],
+          "enum": [
+            "bridge-session",
+            "vscode-session",
+            "persistent"
+          ],
           "enumDescriptions": [
             "每次 Bridge 启动轮换（默认，最安全）。stdio 启动器每次调用重读发现文件，无需改配置；HTTP MCP 用户需更新 mcp.json 的 header。 · Rotate on every Bridge start (default, most secure). The stdio launcher re-reads the discovery file per call; HTTP MCP users must refresh the mcp.json header.",
             "跟随 VS Code 窗口：窗口内重启 Bridge 不变，重启 VS Code 后轮换。HTTP MCP 在窗口内稳定。 · Stable within the VS Code window; rotates when VS Code restarts.",
@@ -223,7 +399,10 @@
         "serialagent-plus.quickCommandsScope": {
           "type": "string",
           "default": "shared",
-          "enum": ["shared", "per-monitor"],
+          "enum": [
+            "shared",
+            "per-monitor"
+          ],
           "enumDescriptions": [
             "所有监视器共用同一份快捷指令：任一监视器里的编辑对全部生效。 · All monitors share one quick-command list; edits anywhere apply everywhere.",
             "每个监视器独立维护自己的快捷指令。 · Each monitor keeps its own quick-command list."
@@ -233,7 +412,11 @@
         "serialagent-plus.language": {
           "type": "string",
           "default": "auto",
-          "enum": ["auto", "zh-cn", "en"],
+          "enum": [
+            "auto",
+            "zh-cn",
+            "en"
+          ],
           "enumDescriptions": [
             "自动：跟随系统 / VS Code 显示语言 · Auto: follow the system / VS Code display language",
             "中文（简体）· Chinese (Simplified)",
@@ -268,6 +451,11 @@
         "id": "serialagent-plus.openMonitorMenu",
         "label": "Serial Monitor",
         "icon": "$(circuit-board)"
+      },
+      {
+        "id": "serialagent-plus.openMonitorMenuZh",
+        "label": "串口监视器",
+        "icon": "$(circuit-board)"
       }
     ],
     "menus": {
@@ -275,34 +463,373 @@
         {
           "submenu": "serialagent-plus.openMonitorMenu",
           "group": "navigation",
-          "when": "config.workbench.editor.editorActionsLocation != 'titleBar' && config.workbench.editor.showTabs != 'none'"
+          "when": "config.workbench.editor.editorActionsLocation != 'titleBar' && config.workbench.editor.showTabs != 'none' && !serialagent-plus.langZh"
+        },
+        {
+          "submenu": "serialagent-plus.openMonitorMenuZh",
+          "group": "navigation",
+          "when": "config.workbench.editor.editorActionsLocation != 'titleBar' && config.workbench.editor.showTabs != 'none' && serialagent-plus.langZh"
         }
       ],
       "serialagent-plus.openMonitorMenu": [
-        { "command": "serialagent-plus.openMonitor1", "when": "serialagent-plus.monitor1", "group": "monitors@1" },
-        { "command": "serialagent-plus.openMonitor2", "when": "serialagent-plus.monitor2", "group": "monitors@2" },
-        { "command": "serialagent-plus.openMonitor3", "when": "serialagent-plus.monitor3", "group": "monitors@3" },
-        { "command": "serialagent-plus.openMonitor4", "when": "serialagent-plus.monitor4", "group": "monitors@4" },
-        { "command": "serialagent-plus.openMonitor5", "when": "serialagent-plus.monitor5", "group": "monitors@5" },
-        { "command": "serialagent-plus.openMonitor6", "when": "serialagent-plus.monitor6", "group": "monitors@6" },
-        { "command": "serialagent-plus.openMonitor7", "when": "serialagent-plus.monitor7", "group": "monitors@7" },
-        { "command": "serialagent-plus.openMonitor8", "when": "serialagent-plus.monitor8", "group": "monitors@8" },
-        { "command": "serialagent-plus.openMonitor9", "when": "serialagent-plus.monitor9", "group": "monitors@9" },
-        { "command": "serialagent-plus.openMonitor10", "when": "serialagent-plus.monitor10", "group": "monitors@10" },
-        { "command": "serialagent-plus.openInTab", "group": "select@1" }
+        {
+          "command": "serialagent-plus.openMonitor1",
+          "when": "serialagent-plus.monitor1 && !serialagent-plus.monitor1Open",
+          "group": "monitors@1"
+        },
+        {
+          "command": "serialagent-plus.openMonitor1Open",
+          "when": "serialagent-plus.monitor1 && serialagent-plus.monitor1Open",
+          "group": "monitors@1"
+        },
+        {
+          "command": "serialagent-plus.openMonitor2",
+          "when": "serialagent-plus.monitor2 && !serialagent-plus.monitor2Open",
+          "group": "monitors@2"
+        },
+        {
+          "command": "serialagent-plus.openMonitor2Open",
+          "when": "serialagent-plus.monitor2 && serialagent-plus.monitor2Open",
+          "group": "monitors@2"
+        },
+        {
+          "command": "serialagent-plus.openMonitor3",
+          "when": "serialagent-plus.monitor3 && !serialagent-plus.monitor3Open",
+          "group": "monitors@3"
+        },
+        {
+          "command": "serialagent-plus.openMonitor3Open",
+          "when": "serialagent-plus.monitor3 && serialagent-plus.monitor3Open",
+          "group": "monitors@3"
+        },
+        {
+          "command": "serialagent-plus.openMonitor4",
+          "when": "serialagent-plus.monitor4 && !serialagent-plus.monitor4Open",
+          "group": "monitors@4"
+        },
+        {
+          "command": "serialagent-plus.openMonitor4Open",
+          "when": "serialagent-plus.monitor4 && serialagent-plus.monitor4Open",
+          "group": "monitors@4"
+        },
+        {
+          "command": "serialagent-plus.openMonitor5",
+          "when": "serialagent-plus.monitor5 && !serialagent-plus.monitor5Open",
+          "group": "monitors@5"
+        },
+        {
+          "command": "serialagent-plus.openMonitor5Open",
+          "when": "serialagent-plus.monitor5 && serialagent-plus.monitor5Open",
+          "group": "monitors@5"
+        },
+        {
+          "command": "serialagent-plus.openMonitor6",
+          "when": "serialagent-plus.monitor6 && !serialagent-plus.monitor6Open",
+          "group": "monitors@6"
+        },
+        {
+          "command": "serialagent-plus.openMonitor6Open",
+          "when": "serialagent-plus.monitor6 && serialagent-plus.monitor6Open",
+          "group": "monitors@6"
+        },
+        {
+          "command": "serialagent-plus.openMonitor7",
+          "when": "serialagent-plus.monitor7 && !serialagent-plus.monitor7Open",
+          "group": "monitors@7"
+        },
+        {
+          "command": "serialagent-plus.openMonitor7Open",
+          "when": "serialagent-plus.monitor7 && serialagent-plus.monitor7Open",
+          "group": "monitors@7"
+        },
+        {
+          "command": "serialagent-plus.openMonitor8",
+          "when": "serialagent-plus.monitor8 && !serialagent-plus.monitor8Open",
+          "group": "monitors@8"
+        },
+        {
+          "command": "serialagent-plus.openMonitor8Open",
+          "when": "serialagent-plus.monitor8 && serialagent-plus.monitor8Open",
+          "group": "monitors@8"
+        },
+        {
+          "command": "serialagent-plus.openMonitor9",
+          "when": "serialagent-plus.monitor9 && !serialagent-plus.monitor9Open",
+          "group": "monitors@9"
+        },
+        {
+          "command": "serialagent-plus.openMonitor9Open",
+          "when": "serialagent-plus.monitor9 && serialagent-plus.monitor9Open",
+          "group": "monitors@9"
+        },
+        {
+          "command": "serialagent-plus.openMonitor10",
+          "when": "serialagent-plus.monitor10 && !serialagent-plus.monitor10Open",
+          "group": "monitors@10"
+        },
+        {
+          "command": "serialagent-plus.openMonitor10Open",
+          "when": "serialagent-plus.monitor10 && serialagent-plus.monitor10Open",
+          "group": "monitors@10"
+        },
+        {
+          "command": "serialagent-plus.openInTab",
+          "group": "select@1"
+        },
+        {
+          "command": "serialagent-plus.createMonitorInEditor",
+          "when": "!serialagent-plus.monitorLimitReached",
+          "group": "create@1"
+        }
       ],
       "commandPalette": [
-        { "command": "serialagent-plus.openMonitor1", "when": "false" },
-        { "command": "serialagent-plus.openMonitor2", "when": "false" },
-        { "command": "serialagent-plus.openMonitor3", "when": "false" },
-        { "command": "serialagent-plus.openMonitor4", "when": "false" },
-        { "command": "serialagent-plus.openMonitor5", "when": "false" },
-        { "command": "serialagent-plus.openMonitor6", "when": "false" },
-        { "command": "serialagent-plus.openMonitor7", "when": "false" },
-        { "command": "serialagent-plus.openMonitor8", "when": "false" },
-        { "command": "serialagent-plus.openMonitor9", "when": "false" },
-        { "command": "serialagent-plus.openMonitor10", "when": "false" },
-        { "command": "serialagent-plus.addMonitor", "when": "false" }
+        {
+          "command": "serialagent-plus.openInTab",
+          "when": "!serialagent-plus.langZh"
+        },
+        {
+          "command": "serialagent-plus.openInTabZh",
+          "when": "serialagent-plus.langZh"
+        },
+        {
+          "command": "serialagent-plus.createMonitorInEditor",
+          "when": "!serialagent-plus.langZh"
+        },
+        {
+          "command": "serialagent-plus.createMonitorInEditorZh",
+          "when": "serialagent-plus.langZh"
+        },
+        {
+          "command": "serialagent-plus.openMonitor1Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor2Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor3Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor4Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor5Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor6Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor7Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor8Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor9Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor10Zh",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor1Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor2Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor3Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor4Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor5Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor6Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor7Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor8Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor9Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor10Open",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor1ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor2ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor3ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor4ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor5ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor6ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor7ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor8ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor9ZhOpen",
+          "when": "false"
+        },
+        {
+          "command": "serialagent-plus.openMonitor10ZhOpen",
+          "when": "false"
+        }
+      ],
+      "serialagent-plus.openMonitorMenuZh": [
+        {
+          "command": "serialagent-plus.openMonitor1Zh",
+          "when": "serialagent-plus.monitor1 && !serialagent-plus.monitor1Open",
+          "group": "monitors@1"
+        },
+        {
+          "command": "serialagent-plus.openMonitor1ZhOpen",
+          "when": "serialagent-plus.monitor1 && serialagent-plus.monitor1Open",
+          "group": "monitors@1"
+        },
+        {
+          "command": "serialagent-plus.openMonitor2Zh",
+          "when": "serialagent-plus.monitor2 && !serialagent-plus.monitor2Open",
+          "group": "monitors@2"
+        },
+        {
+          "command": "serialagent-plus.openMonitor2ZhOpen",
+          "when": "serialagent-plus.monitor2 && serialagent-plus.monitor2Open",
+          "group": "monitors@2"
+        },
+        {
+          "command": "serialagent-plus.openMonitor3Zh",
+          "when": "serialagent-plus.monitor3 && !serialagent-plus.monitor3Open",
+          "group": "monitors@3"
+        },
+        {
+          "command": "serialagent-plus.openMonitor3ZhOpen",
+          "when": "serialagent-plus.monitor3 && serialagent-plus.monitor3Open",
+          "group": "monitors@3"
+        },
+        {
+          "command": "serialagent-plus.openMonitor4Zh",
+          "when": "serialagent-plus.monitor4 && !serialagent-plus.monitor4Open",
+          "group": "monitors@4"
+        },
+        {
+          "command": "serialagent-plus.openMonitor4ZhOpen",
+          "when": "serialagent-plus.monitor4 && serialagent-plus.monitor4Open",
+          "group": "monitors@4"
+        },
+        {
+          "command": "serialagent-plus.openMonitor5Zh",
+          "when": "serialagent-plus.monitor5 && !serialagent-plus.monitor5Open",
+          "group": "monitors@5"
+        },
+        {
+          "command": "serialagent-plus.openMonitor5ZhOpen",
+          "when": "serialagent-plus.monitor5 && serialagent-plus.monitor5Open",
+          "group": "monitors@5"
+        },
+        {
+          "command": "serialagent-plus.openMonitor6Zh",
+          "when": "serialagent-plus.monitor6 && !serialagent-plus.monitor6Open",
+          "group": "monitors@6"
+        },
+        {
+          "command": "serialagent-plus.openMonitor6ZhOpen",
+          "when": "serialagent-plus.monitor6 && serialagent-plus.monitor6Open",
+          "group": "monitors@6"
+        },
+        {
+          "command": "serialagent-plus.openMonitor7Zh",
+          "when": "serialagent-plus.monitor7 && !serialagent-plus.monitor7Open",
+          "group": "monitors@7"
+        },
+        {
+          "command": "serialagent-plus.openMonitor7ZhOpen",
+          "when": "serialagent-plus.monitor7 && serialagent-plus.monitor7Open",
+          "group": "monitors@7"
+        },
+        {
+          "command": "serialagent-plus.openMonitor8Zh",
+          "when": "serialagent-plus.monitor8 && !serialagent-plus.monitor8Open",
+          "group": "monitors@8"
+        },
+        {
+          "command": "serialagent-plus.openMonitor8ZhOpen",
+          "when": "serialagent-plus.monitor8 && serialagent-plus.monitor8Open",
+          "group": "monitors@8"
+        },
+        {
+          "command": "serialagent-plus.openMonitor9Zh",
+          "when": "serialagent-plus.monitor9 && !serialagent-plus.monitor9Open",
+          "group": "monitors@9"
+        },
+        {
+          "command": "serialagent-plus.openMonitor9ZhOpen",
+          "when": "serialagent-plus.monitor9 && serialagent-plus.monitor9Open",
+          "group": "monitors@9"
+        },
+        {
+          "command": "serialagent-plus.openMonitor10Zh",
+          "when": "serialagent-plus.monitor10 && !serialagent-plus.monitor10Open",
+          "group": "monitors@10"
+        },
+        {
+          "command": "serialagent-plus.openMonitor10ZhOpen",
+          "when": "serialagent-plus.monitor10 && serialagent-plus.monitor10Open",
+          "group": "monitors@10"
+        },
+        {
+          "command": "serialagent-plus.openInTabZh",
+          "group": "select@1"
+        },
+        {
+          "command": "serialagent-plus.createMonitorInEditorZh",
+          "when": "!serialagent-plus.monitorLimitReached",
+          "group": "create@1"
+        }
       ]
     }
   },

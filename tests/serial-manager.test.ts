@@ -118,6 +118,20 @@ describe('SerialManager log buffer byte cap (logBufferKB)', () => {
 
     expect(manager.getLogBuffer()).toHaveLength(3); // 1800B ≤ 2048B
   });
+
+  it('evicts via a head pointer and compacts dead entries without losing retained lines', () => {
+    manager.updateSettings({ logBufferKB: 1 }); // 1KB
+    const line = (i: number) => `line-${i}-${'x'.repeat(12)}`;
+    for (let i = 0; i < 3000; i++) { manager.injectLog(line(i)); }
+
+    const buffer = manager.getLogBuffer();
+    expect(buffer.length).toBeGreaterThan(1);
+    expect(buffer.length).toBeLessThan(100);
+    expect(buffer[buffer.length - 1]).toBe(line(2999));
+    expect(buffer[0]).not.toBe(line(0));
+    // 淘汰后仍按字节预算裁剪（允许最后一行本身接近上限）
+    expect(buffer.reduce((sum, entry) => sum + Buffer.byteLength(entry, 'utf8'), 0)).toBeLessThanOrEqual(1024);
+  });
 });
 
 describe('SerialManager idle-gap line wrap (rxIdleWrapMs)', () => {
@@ -176,6 +190,45 @@ describe('SerialManager idle-gap line wrap (rxIdleWrapMs)', () => {
     expect(manager.getLogBuffer()).toEqual(['msh > ']);
   });
 
+  it('text mode: reassembles lines split across chunks and keeps the unterminated tail pending', () => {
+    manager.updateSettings({ showTimestamp: false });
+    (manager as any)._processReceivedData(Buffer.from('abc'));
+    (manager as any)._processReceivedData(Buffer.from('def\r'));
+    (manager as any)._processReceivedData(Buffer.from('\nnext-'));
+    (manager as any)._processReceivedData(Buffer.from('line'));
+
+    expect(webviewLines).toEqual(['abcdef\n']);
+    expect(manager.getLogBuffer()).toEqual(['abcdef']);
+
+    vi.advanceTimersByTime(20); // partial flush of the remaining unterminated line
+    expect(manager.getLogBuffer()).toEqual(['abcdef', 'next-line']);
+  });
+
+  it('text mode: flushes with a warning once an unterminated stream exceeds the 1MB guard', () => {
+    manager.updateSettings({ showTimestamp: false, logBufferKB: 10240 });
+    (manager as any)._processReceivedData(Buffer.alloc(600_000, 0x61));
+    (manager as any)._processReceivedData(Buffer.alloc(500_000, 0x62));
+
+    const buffer = manager.getLogBuffer();
+    expect(buffer[0]).toBe('[WARN] RX buffer overflow (1048576 bytes), force flushing');
+    expect(buffer[1]).toHaveLength(1_100_000);
+    expect(buffer[1].startsWith('aaa')).toBe(true);
+    expect(buffer[1].endsWith('bbb')).toBe(true);
+    // 溢出冲刷后缓冲清空，后续数据重新累积
+    (manager as any)._processReceivedData(Buffer.from('tail\n'));
+    expect(manager.getLogBuffer().pop()).toBe('tail');
+  });
+
+  it('HEX mode: several chunks flushed together are joined with single spaces', () => {
+    manager.updateSettings({ hexMode: true, rxIdleWrapMs: 5 });
+    (manager as any)._processReceivedData(Buffer.from([0x01, 0x02]));
+    (manager as any)._processReceivedData(Buffer.from([0x03]));
+    vi.advanceTimersByTime(5); // wrap 先于 20ms partial：一次性送出全部增量
+
+    expect(webviewLines).toEqual(['01 02 03', '\n']);
+    expect(manager.getLogBuffer()[0]).toMatch(/01 02 03$/);
+  });
+
   it('HEX mode: wrap threshold below the 20ms partial flush still commits immediately', () => {
     manager.updateSettings({ hexMode: true, rxIdleWrapMs: 5 });
     (manager as any)._processReceivedData(Buffer.from([0xaa]));
@@ -231,42 +284,47 @@ describe('SerialManager raw-byte hex ring buffer (getHexBuffer)', () => {
     vi.useRealTimers();
   });
 
-  it('captures every RX chunk as a hex text block, preserving chunk boundaries', () => {
+  it('captures RX chunks aggregated into hex text blocks', () => {
     (manager as any)._processReceivedData(Buffer.from('ok\r\n'));
     (manager as any)._processReceivedData(Buffer.from([0x00, 0xff]));
 
-    expect(manager.getHexBuffer()).toEqual(['6F 6B 0D 0A', '00 FF']);
-  });
-
-  it('works in text display mode (independent of decode log)', () => {
-    manager.updateSettings({ hexMode: false, showTimestamp: false });
-    (manager as any)._processReceivedData(Buffer.from([0x01, 0x02]));
-
-    expect(manager.getHexBuffer()).toEqual(['01 02']);
-    // 解码路径照常工作：无换行数据留在部分行缓冲（不影响 hex 缓冲）
-    expect(manager.getLogBuffer()).toEqual([]);
-  });
-
-  it('drops the oldest blocks once the byte budget is exceeded', () => {
-    // logBufferKB=1 → 预算 1024 字节；每块 1024 字节数据约 2.7KB hex 文本
-    manager.updateSettings({ logBufferKB: 1 });
-    for (let i = 0; i < 3; i++) {
-      (manager as any)._processReceivedData(Buffer.alloc(1024, i + 1));
-    }
-
+    // 聚合语义：两个 chunk 共 6 字节 < 256 → 合并为一个块
     const buffer = manager.getHexBuffer();
-    expect(buffer.length).toBeLessThan(3);
-    // 最旧块已被淘汰（首块 0x01 开头不再存在）
-    expect(buffer.some((block) => block.startsWith('01 '))).toBe(false);
-    // 最新块完整保留
-    expect(buffer[buffer.length - 1].endsWith('03')).toBe(true);
+    expect(buffer).toHaveLength(1);
+    expect(buffer[0]).toBe('6F 6B 0D 0A 00 FF');
   });
 
-  it('is cleared together with clearLog', () => {
-    (manager as any)._processReceivedData(Buffer.from([0x11]));
-    expect(manager.getHexBuffer()).toHaveLength(1);
+  it('splits aggregated blocks at RX_HEX_BLOCK_BYTES (256 bytes)', () => {
+    (manager as any)._processReceivedData(Buffer.alloc(300, 0xab));
+    const buffer = manager.getHexBuffer();
+    // 300 字节 → 满块 256 + 读取时尾部冲刷挂起 44（getHexBuffer 语义 = 完整数据）
+    expect(buffer).toHaveLength(2);
+    expect(buffer[0].split(' ')).toHaveLength(256);
+    expect(buffer[1].split(' ')).toHaveLength(44);
+    expect(buffer[1].endsWith('AB')).toBe(true);
+  });
 
+  it('flushes the pending partial block when reading (copy/save path), not on clear', () => {
+    (manager as any)._processReceivedData(Buffer.from([0x11]));
+    // 挂起半块：getHexBuffer 读取时尾部冲刷（复制/保存路径拿得到数据）
+    expect(manager.getHexBuffer()).toEqual(['11']);
+
+    // clearLog 语义 = 丢弃：挂起半块一并清空，不产生块
+    (manager as any)._processReceivedData(Buffer.from([0x22]));
     manager.clearLog();
     expect(manager.getHexBuffer()).toEqual([]);
+  });
+
+  it('keeps the newest hex blocks after head-pointer compaction', () => {
+    manager.updateSettings({ logBufferKB: 1 }); // 1KB hex text ≈ 1 个 256 字节块
+    for (let i = 0; i < 1200; i++) {
+      (manager as any)._pushHexBuffer(Buffer.alloc(256, i & 0xff));
+    }
+    (manager as any)._pushHexBuffer(Buffer.from([0x11]));
+
+    const blocks = manager.getHexBuffer();
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toBe(Array(256).fill('AF').join(' ')); // 1199 & 0xff = 0xAF
+    expect(blocks[1]).toBe('11');
   });
 });

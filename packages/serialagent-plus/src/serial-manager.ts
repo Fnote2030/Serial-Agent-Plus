@@ -18,6 +18,21 @@ let serialportError: string | null = null;
 // 大小由 logBufferKB 配置（默认 1024KB，最大 10240KB），超限从最旧端丢弃
 const LOG_BUFFER_KB_LIMIT = 10240;
 const MAX_RX_BUFFER = 1024 * 1024;
+/** hex 环形缓冲的单块字节数（连续 chunk 聚合到此大小再切块） */
+const RX_HEX_BLOCK_BYTES = 256;
+/** 字节 → 两位大写十六进制文本的查表（避免逐字节 toString/padStart/toUpperCase） */
+const HEX_BYTE_TEXT: string[] = Array.from(
+  { length: 256 },
+  (_, byte) => byte.toString(16).padStart(2, '0').toUpperCase(),
+);
+
+function formatHexBytes(bytes: Uint8Array): string {
+  const parts = new Array<string>(bytes.length);
+  for (let i = 0; i < bytes.length; i++) {
+    parts[i] = HEX_BYTE_TEXT[bytes[i]];
+  }
+  return parts.join(' ');
+}
 const RECONNECT_INTERVAL_MS = 2000;
 const PORT_METADATA_TIMEOUT_MS = 3000;
 const DEFAULT_METADATA_CACHE_MS = 30_000;
@@ -74,17 +89,35 @@ function requireSerialPort(): SerialPortStatic | null {
 export class SerialManager implements SerialRuntime {
   private _port: SerialPortClass | null = null;
   private _logBuffer: string[] = [];
+  /** 已淘汰条目保留在数组头部作为死区，避免每次淘汰都整体搬移（shift 是 O(n)） */
+  private _logBufferHead = 0;
   private _logBufferBytes = 0;
-  /** 原始接收字节环形缓冲（hex 文本块，"41 42 0D"），与解码日志互不影响 */
-  private _hexBuffer: string[] = [];
+  /**
+   * 原始接收字节环形缓冲：直接保存真实字节（每块 ≤ RX_HEX_BLOCK_BYTES），
+   * 只有复制/保存/MCP 读取时才格式化为 "41 42 0D" 文本块。
+   * _hexBlocks 按顺序记录每块字节数（满块 256，尾部冲刷块可更短），
+   * _hexBlockHead 之前是已淘汰死区；_hexStart/_hexEnd 为字节缓冲内的有效区间。
+   */
+  private _hexBytes: Buffer = Buffer.alloc(0);
+  private _hexStart = 0;
+  private _hexEnd = 0;
+  private _hexBlocks: number[] = [];
+  private _hexBlockHead = 0;
+  /** 等价 hex 文本字节数（"AA BB" 每字节 3 字符、每块少 1 个尾随空格），沿用 logBufferKB 裁剪语义 */
   private _hexBufferBytes = 0;
+  /** 文本模式未完行的字节缓冲：可增长容量 + [start, end) 有效区间，避免每 chunk 整段复制 */
   private _rxBuffer: Buffer = Buffer.alloc(0);
+  private _rxStart = 0;
+  private _rxEnd = 0;
   private _config: SerialConfig = { ...DEFAULT_CONFIG };
   private _rxFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private _rxWrapTimer: ReturnType<typeof setTimeout> | null = null;
-  // HEX 空闲换行的累积状态（文本模式不换行，保持实时行）
-  private _hexPending = '';
-  private _hexSentLen = 0;
+  // HEX 空闲换行的累积状态（文本模式不换行，保持实时行）：按分片保存，提交时才 join 一次
+  private _hexPendingChunks: string[] = [];
+  /** 当前 HEX 行累计的显示字符数（含分片间空格），用于 1MB 单行保护 */
+  private _hexPendingChars = 0;
+  /** 已通过 partial flush 发送给 webview/订阅者的分片数 */
+  private _hexSentChunks = 0;
 
   private _rxBytes = 0;
   private _txBytes = 0;
@@ -254,12 +287,14 @@ export class SerialManager implements SerialRuntime {
     if (partial.hexMode === true && !this._config.hexMode) {
       // 文本 → HEX：先按文本提交未完行
       this._clearRxWrap();
-      if (this._rxBuffer.length > 0) {
+      if (this._rxEnd - this._rxStart > 0) {
         this._flushPendingRx();
-        const flushed = this._logBuffer[this._logBuffer.length - 1] ?? '';
+        const lastIndex = this._logBuffer.length - 1;
+        const flushed = lastIndex >= this._logBufferHead ? this._logBuffer[lastIndex] : '';
         if (flushed) {
           const popped = this._logBuffer.pop();
           if (popped !== undefined) { this._logBufferBytes -= Buffer.byteLength(popped, 'utf8'); }
+          this._compactLogBuffer();
           this._commitWrappedLine(flushed);
         }
       }
@@ -267,10 +302,11 @@ export class SerialManager implements SerialRuntime {
       // HEX → 文本：提交累积的 HEX 行
       this._clearRxWrap();
       this._clearRxPartialFlush();
-      if (this._hexPending) {
-        const line = this._hexPending;
-        this._hexPending = '';
-        this._hexSentLen = 0;
+      if (this._hexPendingChunks.length > 0) {
+        const line = this._hexPendingChunks.join(' ');
+        this._hexPendingChunks = [];
+        this._hexPendingChars = 0;
+        this._hexSentChunks = 0;
         this._commitWrappedLine(line);
       }
     }
@@ -285,32 +321,155 @@ export class SerialManager implements SerialRuntime {
   get rxBytes(): number { return this._rxBytes; }
   get txBytes(): number { return this._txBytes; }
 
-  getLogBuffer(): string[] { return [...this._logBuffer]; }
+  getLogBuffer(): string[] { return this._logBuffer.slice(this._logBufferHead); }
   clearLog(): void {
     this._logBuffer = [];
+    this._logBufferHead = 0;
     this._logBufferBytes = 0;
+    this._hexBlockPendingLen = 0;
     this._clearHexBuffer();
   }
 
-  /** 原始接收字节的 hex 文本块（"41 42 0D"），与解码日志互不影响 */
-  getHexBuffer(): string[] { return [...this._hexBuffer]; }
+  /** 取走 hex 块（含挂起半块的尾部冲刷）：复制/保存/MCP 读取时调用。
+   * 缓冲内部按原始字节保存，这里才格式化为 "41 42 0D" 文本块。 */
+  getHexBuffer(): string[] {
+    this._flushHexBlockPending();
+    const blocks: string[] = [];
+    let offset = this._hexStart;
+    for (let i = this._hexBlockHead; i < this._hexBlocks.length; i++) {
+      const length = this._hexBlocks[i];
+      blocks.push(formatHexBytes(this._hexBytes.subarray(offset, offset + length)));
+      offset += length;
+    }
+    return blocks;
+  }
 
   private _clearHexBuffer(): void {
-    this._hexBuffer = [];
+    this._hexBytes = Buffer.alloc(0);
+    this._hexStart = 0;
+    this._hexEnd = 0;
+    this._hexBlocks = [];
+    this._hexBlockHead = 0;
     this._hexBufferBytes = 0;
   }
 
-  /** 原始接收 chunk → hex 文本入环形缓冲（每 chunk 一块，按字节上限裁剪最旧块） */
+  /** 死区过大时压缩数组（相对淘汰语义由 head 承担，压缩不影响内容） */
+  private _compactLogBuffer(): void {
+    if (this._logBufferHead >= this._logBuffer.length) {
+      this._logBuffer = [];
+      this._logBufferHead = 0;
+      return;
+    }
+    if (this._logBufferHead >= 1024 && this._logBufferHead * 2 >= this._logBuffer.length) {
+      this._logBuffer = this._logBuffer.slice(this._logBufferHead);
+      this._logBufferHead = 0;
+    }
+  }
+
+  /** 原始接收 chunk → 原始字节入环形缓冲。
+   * 连续 chunk 聚合到 RX_HEX_BLOCK_BYTES（默认 256 字节/块）再切块：
+   * serialport 默认 64 字节/事件，64 字节一块会让块数虚多、read_serial_hex
+   * 默认 50 块的回看窗口变短；聚合后块数与字节量比例更合理。
+   * 聚合仅影响"块的切分"，环形缓冲按等价 hex 文本字节上限裁剪的总量语义不变。 */
+  /** 固定 256 字节暂存块：跨 chunk 写入偏移，满块才把原始字节写入环形缓冲 */
+  private _hexBlockPending: Buffer = Buffer.alloc(RX_HEX_BLOCK_BYTES);
+  private _hexBlockPendingLen = 0;
+
   private _pushHexBuffer(chunk: Buffer): void {
-    if (chunk.length === 0) { return; }
-    const block = Array.from(chunk)
-      .map((byte) => byte.toString(16).padStart(2, '0').toUpperCase())
-      .join(' ');
-    this._hexBuffer.push(block);
-    this._hexBufferBytes += Buffer.byteLength(block, 'utf8');
-    while (this._hexBuffer.length > 1 && this._hexBufferBytes > this._hexBufferLimitBytes()) {
-      this._hexBufferBytes -= Buffer.byteLength(this._hexBuffer[0], 'utf8');
-      this._hexBuffer.shift();
+    let offset = 0;
+    while (offset < chunk.length) {
+      const space = RX_HEX_BLOCK_BYTES - this._hexBlockPendingLen;
+      const take = Math.min(space, chunk.length - offset);
+      chunk.copy(this._hexBlockPending, this._hexBlockPendingLen, offset, offset + take);
+      this._hexBlockPendingLen += take;
+      offset += take;
+      if (this._hexBlockPendingLen === RX_HEX_BLOCK_BYTES) {
+        this._pushHexBlock(this._hexBlockPending);
+        this._hexBlockPendingLen = 0;
+      }
+    }
+  }
+
+  /** 把挂起未满块的字节提交为最后一块（复制/保存时尾部冲刷用） */
+  private _flushHexBlockPending(): void {
+    if (this._hexBlockPendingLen === 0) { return; }
+    const pending = this._hexBlockPending.subarray(0, this._hexBlockPendingLen);
+    this._hexBlockPendingLen = 0;
+    this._pushHexBlock(pending);
+  }
+
+  /** 追加一块原始字节（拷贝进环形存储，暂存块随后可复用） */
+  private _pushHexBlock(block: Buffer): void {
+    const length = block.length;
+    if (length === 0) { return; }
+    this._appendHexBytes(block);
+    this._hexBlocks.push(length);
+    // hex 文本 "AA BB"：每字节 3 字符，仅最后一块少 1 个尾随空格 → 3*L-1
+    this._hexBufferBytes += 3 * length - 1;
+    const limit = this._hexBufferLimitBytes();
+    while (this._hexBlocks.length - this._hexBlockHead > 1 && this._hexBufferBytes > limit) {
+      const dropped = this._hexBlocks[this._hexBlockHead];
+      this._hexBufferBytes -= 3 * dropped - 1;
+      this._hexStart += dropped;
+      this._hexBlockHead += 1;
+    }
+    this._compactHexStorage();
+  }
+
+  /** 追加原始字节到环形存储：容量不足时压缩/扩容，不丢失存活块 */
+  private _appendHexBytes(block: Buffer): void {
+    const length = block.length;
+    if (this._hexBytes.length - this._hexEnd < length) {
+      const live = this._hexEnd - this._hexStart;
+      if (this._hexStart > 0 && this._hexBytes.length - live >= length) {
+        this._hexBytes.copy(this._hexBytes, 0, this._hexStart, this._hexEnd);
+        this._hexStart = 0;
+        this._hexEnd = live;
+      } else {
+        const needed = live + length;
+        let capacity = Math.max(4096, this._hexBytes.length * 2);
+        while (capacity < needed) { capacity *= 2; }
+        const next = Buffer.allocUnsafe(capacity);
+        if (live > 0) { this._hexBytes.copy(next, 0, this._hexStart, this._hexEnd); }
+        this._hexBytes = next;
+        this._hexStart = 0;
+        this._hexEnd = live;
+      }
+    }
+    block.copy(this._hexBytes, this._hexEnd);
+    this._hexEnd += length;
+  }
+
+  /** 回收原始字节存储：没有存活字节时释放；死区过大或容量明显超出时压缩/缩容 */
+  private _compactHexStorage(): void {
+    const live = this._hexEnd - this._hexStart;
+    if (live <= 0) {
+      this._hexBytes = Buffer.alloc(0);
+      this._hexStart = 0;
+      this._hexEnd = 0;
+      return;
+    }
+    if (this._hexBlockHead >= this._hexBlocks.length) {
+      this._hexBlocks = [];
+      this._hexBlockHead = 0;
+    } else if (this._hexBlockHead >= 1024 && this._hexBlockHead * 2 >= this._hexBlocks.length) {
+      this._hexBlocks = this._hexBlocks.slice(this._hexBlockHead);
+      this._hexBlockHead = 0;
+    }
+    if (this._hexStart > 0
+      && (this._hexStart * 2 >= this._hexEnd || this._hexBytes.length - this._hexEnd < RX_HEX_BLOCK_BYTES)) {
+      this._hexBytes.copy(this._hexBytes, 0, this._hexStart, this._hexEnd);
+      this._hexStart = 0;
+      this._hexEnd = live;
+    }
+    if (this._hexBytes.length > 65536 && live * 4 <= this._hexBytes.length) {
+      let capacity = 4096;
+      while (capacity < live * 2) { capacity *= 2; }
+      const next = Buffer.allocUnsafe(capacity);
+      this._hexBytes.copy(next, 0, this._hexStart, this._hexEnd);
+      this._hexBytes = next;
+      this._hexStart = 0;
+      this._hexEnd = live;
     }
   }
 
@@ -358,10 +517,11 @@ export class SerialManager implements SerialRuntime {
   private _pushLogBuffer(line: string): void {
     this._logBuffer.push(line);
     this._logBufferBytes += Buffer.byteLength(line, 'utf8');
-    while (this._logBuffer.length > 1 && this._logBufferBytes > this._logBufferLimitBytes()) {
-      this._logBufferBytes -= Buffer.byteLength(this._logBuffer[0], 'utf8');
-      this._logBuffer.shift();
+    while (this._logBuffer.length - this._logBufferHead > 1 && this._logBufferBytes > this._logBufferLimitBytes()) {
+      this._logBufferBytes -= Buffer.byteLength(this._logBuffer[this._logBufferHead], 'utf8');
+      this._logBufferHead++;
     }
+    this._compactLogBuffer();
   }
 
   private _logBufferLimitBytes(): number {
@@ -385,14 +545,14 @@ export class SerialManager implements SerialRuntime {
       // HEX 模式：字节累积到当前行，空闲超过 rxIdleWrapMs 才换行提交，
       // 20ms 部分刷新先行送出增量（webview 实时行 / MCP 订阅可见）
       if (chunk.length > 0) {
-        const hex = Array.from(chunk)
-          .map((byte) => byte.toString(16).padStart(2, '0').toUpperCase())
-          .join(' ');
-        this._hexPending = this._hexPending ? `${this._hexPending} ${hex}` : hex;
+        const hex = formatHexBytes(chunk);
+        if (this._hexPendingChunks.length > 0) { this._hexPendingChars += 1; }
+        this._hexPendingChunks.push(hex);
+        this._hexPendingChars += hex.length;
       }
       // 单行保护：持续数据流会不断推迟空闲换行，超限时强制提交一行，
-      // 与文本路径的 MAX_RX_BUFFER 兜底一致，避免 _hexPending 无限增长
-      if (this._hexPending.length > MAX_RX_BUFFER) {
+      // 与文本路径的 MAX_RX_BUFFER 兜底一致，避免 HEX 行无限增长
+      if (this._hexPendingChars > MAX_RX_BUFFER) {
         this._clearRxWrap();
         this._wrapPendingRx();
         return;
@@ -402,12 +562,12 @@ export class SerialManager implements SerialRuntime {
       return;
     }
 
-    this._rxBuffer = Buffer.concat([this._rxBuffer, chunk]);
-    if (this._rxBuffer.length > MAX_RX_BUFFER) {
-      const overflow = decodeSerialText(this._rxBuffer, this._config.encoding);
+    this._appendRxBuffer(chunk);
+    if (this._rxEnd - this._rxStart > MAX_RX_BUFFER) {
+      const overflow = decodeSerialText(this._rxBuffer.subarray(this._rxStart, this._rxEnd), this._config.encoding);
       this._appendLogLine(`[WARN] RX buffer overflow (${MAX_RX_BUFFER} bytes), force flushing`);
       this._appendLogLine(overflow);
-      this._rxBuffer = Buffer.alloc(0);
+      this._resetRxBuffer();
     }
 
     // Schedule a partial-line flush: prompt/redraw output has no trailing newline,
@@ -415,9 +575,9 @@ export class SerialManager implements SerialRuntime {
     this._scheduleRxPartialFlush();
 
     let idx: number;
-    while ((idx = this._rxBuffer.indexOf(0x0A)) !== -1) {
-      const lineBytes = this._rxBuffer.subarray(0, idx);
-      this._rxBuffer = this._rxBuffer.subarray(idx + 1);
+    while ((idx = this._rxBuffer.indexOf(0x0A, this._rxStart)) !== -1 && idx < this._rxEnd) {
+      const lineBytes = this._rxBuffer.subarray(this._rxStart, idx);
+      this._rxStart = idx + 1;
 
       let text = decodeSerialText(lineBytes, this._config.encoding);
       if (text.endsWith('\r')) { text = text.slice(0, -1); }
@@ -436,9 +596,65 @@ export class SerialManager implements SerialRuntime {
     // Everything drained by complete lines - cancel the pending partial flush.
     // 文本模式不做空闲换行：无 \r\n 的数据（提示符/回显/redraw）一直留在实时行，
     // 只有 HEX 显示模式使用 rxIdleWrapMs 空闲换行。
-    if (this._rxBuffer.length === 0) {
+    this._compactRxBuffer();
+    if (this._rxEnd === this._rxStart) {
       this._clearRxPartialFlush();
       this._clearRxWrap();
+    }
+  }
+
+  private _resetRxBuffer(): void {
+    this._rxBuffer = Buffer.alloc(0);
+    this._rxStart = 0;
+    this._rxEnd = 0;
+  }
+
+  /** 追加接收 chunk：容量不足时按需扩容/压缩，避免每来一段就把整条未完行复制一遍 */
+  private _appendRxBuffer(chunk: Buffer): void {
+    if (chunk.length === 0) { return; }
+    const pending = this._rxEnd - this._rxStart;
+    if (this._rxBuffer.length - this._rxEnd < chunk.length) {
+      if (this._rxStart > 0 && this._rxBuffer.length - pending >= chunk.length) {
+        this._rxBuffer.copy(this._rxBuffer, 0, this._rxStart, this._rxEnd);
+        this._rxStart = 0;
+        this._rxEnd = pending;
+      } else {
+        const needed = pending + chunk.length;
+        let capacity = this._rxBuffer.length > 0 ? this._rxBuffer.length : 256;
+        while (capacity < needed) {
+          const doubled = Math.min(capacity * 2, MAX_RX_BUFFER);
+          capacity = doubled > capacity ? doubled : needed;
+        }
+        const next = Buffer.allocUnsafe(capacity);
+        this._rxBuffer.copy(next, 0, this._rxStart, this._rxEnd);
+        this._rxBuffer = next;
+        this._rxStart = 0;
+        this._rxEnd = pending;
+      }
+    }
+    chunk.copy(this._rxBuffer, this._rxEnd);
+    this._rxEnd += chunk.length;
+  }
+
+  /** 日志行处理后回收缓冲空间：大块搬走后的残余复制到新容量，空闲大缓冲及时缩容 */
+  private _compactRxBuffer(): void {
+    const pending = this._rxEnd - this._rxStart;
+    if (pending === 0) {
+      this._resetRxBuffer();
+      return;
+    }
+    if (this._rxBuffer.length > 4096 && pending * 4 <= this._rxBuffer.length) {
+      const next = Buffer.allocUnsafe(Math.max(256, pending));
+      this._rxBuffer.copy(next, 0, this._rxStart, this._rxEnd);
+      this._rxBuffer = next;
+      this._rxStart = 0;
+      this._rxEnd = pending;
+      return;
+    }
+    if (this._rxStart >= 4096 && this._rxStart * 2 >= this._rxEnd) {
+      this._rxBuffer.copy(this._rxBuffer, 0, this._rxStart, this._rxEnd);
+      this._rxStart = 0;
+      this._rxEnd = pending;
     }
   }
 
@@ -474,9 +690,11 @@ export class SerialManager implements SerialRuntime {
   private _flushPendingRx(): void {
     this._rxFlushTimer = null;
     if (this._config.hexMode) {
-      if (this._hexPending.length > this._hexSentLen) {
-        const delta = this._hexPending.slice(this._hexSentLen);
-        this._hexSentLen = this._hexPending.length;
+      if (this._hexPendingChunks.length > this._hexSentChunks) {
+        const parts = this._hexPendingChunks.slice(this._hexSentChunks);
+        // 已发过分片时新增量以一个空格开头：webview 实时行逐段拼接后与完整行一致
+        const delta = (this._hexSentChunks > 0 ? ' ' : '') + parts.join(' ');
+        this._hexSentChunks = this._hexPendingChunks.length;
         // 增量只发 webview/订阅通道，不进日志缓冲：提交时整行写入，
         // 避免分片与完整行并存（MCP 回显行插入分片间时）造成 Save/MCP 回看重复
         this._onLog?.(delta);
@@ -486,9 +704,9 @@ export class SerialManager implements SerialRuntime {
       }
       return;
     }
-    if (this._rxBuffer.length === 0) { return; }
-    const text = decodeSerialText(this._rxBuffer, this._config.encoding);
-    this._rxBuffer = Buffer.alloc(0);
+    if (this._rxEnd === this._rxStart) { return; }
+    const text = decodeSerialText(this._rxBuffer.subarray(this._rxStart, this._rxEnd), this._config.encoding);
+    this._resetRxBuffer();
     this._appendPartialLine(text);
   }
 
@@ -499,10 +717,11 @@ export class SerialManager implements SerialRuntime {
   private _wrapPendingRx(): void {
     this._rxWrapTimer = null;
     this._flushPendingRx(); // 先送出剩余增量，保证 webview 实时行完整
-    if (this._config.hexMode && this._hexPending) {
-      const line = this._hexPending;
-      this._hexPending = '';
-      this._hexSentLen = 0;
+    if (this._config.hexMode && this._hexPendingChunks.length > 0) {
+      const line = this._hexPendingChunks.join(' ');
+      this._hexPendingChunks = [];
+      this._hexPendingChars = 0;
+      this._hexSentChunks = 0;
       this._commitWrappedLine(line);
     }
   }
@@ -512,13 +731,17 @@ export class SerialManager implements SerialRuntime {
     // 尾部 partial 条目逐条拼接应恰为该行：替换为带时间戳的完整行
     let merged = '';
     let removeCount = 0;
-    for (let i = this._logBuffer.length - 1; i >= 0 && merged.length < line.length; i--) {
+    for (let i = this._logBuffer.length - 1; i >= this._logBufferHead && merged.length < line.length; i--) {
       merged = this._logBuffer[i] + merged;
       removeCount++;
     }
-    if (merged === line) {
-      const removed = this._logBuffer.splice(this._logBuffer.length - removeCount, removeCount);
-      for (const entry of removed) { this._logBufferBytes -= Buffer.byteLength(entry, 'utf8'); }
+    if (merged === line && removeCount > 0) {
+      const keep = this._logBuffer.length - removeCount;
+      if (keep >= this._logBufferHead) {
+        const removed = this._logBuffer.splice(keep, removeCount);
+        for (const entry of removed) { this._logBufferBytes -= Buffer.byteLength(entry, 'utf8'); }
+        this._compactLogBuffer();
+      }
     }
     const tsLine = this._config.showTimestamp ? `${this._createLogTimestamp()} ${line}` : line;
     this._pushLogBuffer(tsLine);
@@ -541,13 +764,14 @@ export class SerialManager implements SerialRuntime {
   private _cleanupPort(): void {
     this._clearRxPartialFlush();
     this._clearRxWrap();
-    this._hexPending = '';
-    this._hexSentLen = 0;
+    this._hexPendingChunks = [];
+    this._hexPendingChars = 0;
+    this._hexSentChunks = 0;
     if (this._port) {
       this._port.removeAllListeners();
       this._port = null;
     }
-    this._rxBuffer = Buffer.alloc(0);
+    this._resetRxBuffer();
   }
 
   private _startReconnect(): void {

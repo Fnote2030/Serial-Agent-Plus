@@ -78,6 +78,35 @@ export interface McpJsonDeps {
   /** VS Code User 目录（含 mcp.json）。缺省按平台标准布局推导；
    * 扩展宿主应传 context.globalStorageUri 向上两级（覆盖 Insiders/VSCodium/便携模式） */
   userDir?: string;
+  /** globalState（一次性写入标记：条目被用户删除或被编辑器迁移走后不再写回）。
+   * 传 context.globalState；缺省（诊断/测试）按"可迁移"处理（宁可不写回，不产生重复） */
+  state?: { get<T>(key: string, defaultValue: T): T; update(key: string, value: unknown): Thenable<void> | void };
+  /** 宿主 VS Code 版本（vscode.version）。低于 {@link MCP_MIGRATION_INTRODUCED_VERSION}
+   * 的版本没有托管迁移：条目缺失一律写回（自愈）；达到或超过则按一次性标记规则 */
+  vscodeVersion?: string;
+}
+
+/** 一次性写入标记（globalState）：区分"从未配置"与"条目曾被移除/迁移" */
+const WRITTEN_FLAG_KEY = 'mcpAutoConfigWritten';
+
+/**
+ * VS Code 从该版本起 MCP 管理视图可能把文件式配置迁移到托管位置
+ * （1.151 实证有"可进行迁移"徽章；1.148 起 Agents Window / MCP 服务器管理时代开始，
+ * 保守取 1.148——阈值偏低只会退化为"尊重删除"，绝不会产生重复条目）。
+ */
+export const MCP_MIGRATION_INTRODUCED_VERSION = '1.148.0';
+
+/** 语义化版本数值比较：version >= baseline（字典序会错判 1.0.10 < 1.0.9） */
+export function isVersionAtLeast(version: string, baseline: string = MCP_MIGRATION_INTRODUCED_VERSION): boolean {
+  const parse = (v: string) => v.split('.').map((n) => parseInt(n, 10) || 0);
+  const a = parse(version);
+  const b = parse(baseline);
+  for (let i = 0; i < 3; i++) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) { return av > bv; }
+  }
+  return true;
 }
 
 /** 用户级 mcp.json 路径（userDir 优先；否则按平台标准布局：Windows / macOS / Linux 的 VS Code 用户目录） */
@@ -95,10 +124,17 @@ export function getUserMcpJsonPath(homeDir: string = os.homedir(), userDir?: str
 }
 
 /**
- * 引导 mcp.json 的静态条目（幂等）：
- * - 条目缺失：写入（command=node + 内联引导脚本）；
+ * 引导 mcp.json 的静态条目（幂等 + 一次性写入）：
+ * - 条目缺失：
+ *   - 传入了 state 且从未成功写过（首次安装）：写入；
+ *   - 传入了 state、曾成功写过、且宿主 VS Code 具备托管迁移（≥ 1.148.0）：条目被
+ *     用户删除或被编辑器迁移走（VS Code 1.151+ 的 MCP 管理会提示/执行把文件式
+ *     配置迁移到托管位置）——尊重该状态，不再写回，避免每次启动重复注入产生重复条目；
+ *   - 传入了 state、曾成功写过、宿主低于迁移版本：无托管迁移，条目缺失一律写回（自愈）；
+ *   - 未传 state（诊断/测试）：写入（保持旧行为）。
  * - 条目已与本方案一致（含引导脚本特征）：不动（sync 同步值相同，零冲突）；
- * - 条目是旧形态（如 http url、指向启动器文件的路径）：改写为新形态（一次性迁移）。
+ * - 条目是旧形态（如 http url、旧脚本、规范外字段）：改写为新形态（原地升级，
+ *   不受一次性标记影响——条目还在文件里就保持它最新）。
  */
 export function ensureMcpJsonBootstrap(deps: McpJsonDeps, homeDir: string = os.homedir()): boolean {
   const filePath = getUserMcpJsonPath(homeDir, deps.userDir);
@@ -109,6 +145,11 @@ export function ensureMcpJsonBootstrap(deps: McpJsonDeps, homeDir: string = os.h
     command: 'node',
     args: ['-e', buildBootstrapScript()],
   };
+  const writtenOnce = deps.state?.get<boolean>(WRITTEN_FLAG_KEY, false) === true;
+  // 旧版 VS Code（无托管迁移）：条目缺失一律写回（自愈）；新版按一次性标记规则
+  const migrationCapable = deps.vscodeVersion !== undefined
+    ? isVersionAtLeast(deps.vscodeVersion)
+    : true;
 
   let file: any;
   try {
@@ -130,6 +171,14 @@ export function ensureMcpJsonBootstrap(deps: McpJsonDeps, homeDir: string = os.h
   // 在扩展升级后被重写为当前形态，而不是被误判为最新
   const isAlreadyBootstrapped = JSON.stringify(existing) === JSON.stringify(entry);
   if (isAlreadyBootstrapped) {
+    deps.state?.update(WRITTEN_FLAG_KEY, true);
+    return false;
+  }
+
+  // 条目缺失且曾写过：仅可迁移的新版视为"被用户删除或被编辑器迁移走"，尊重之；
+  // 旧版（无迁移功能）始终自愈写回
+  if (existing === undefined && writtenOnce && migrationCapable) {
+    deps.logger.appendLine(`[Serial Agent Plus MCP] ${SERVER_KEY} entry is absent from mcp.json (removed by the user or migrated by the editor); not writing it back`);
     return false;
   }
 
@@ -140,6 +189,7 @@ export function ensureMcpJsonBootstrap(deps: McpJsonDeps, homeDir: string = os.h
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) { fs.mkdirSync(dir, { recursive: true }); }
     fs.writeFileSync(filePath, `${JSON.stringify({ ...file, servers }, null, 2)}\n`, 'utf8');
+    deps.state?.update(WRITTEN_FLAG_KEY, true);
     return true;
   } catch (err) {
     deps.logger.appendLine(`[Serial Agent Plus MCP] mcp.json write failed: ${err instanceof Error ? err.message : String(err)}`);

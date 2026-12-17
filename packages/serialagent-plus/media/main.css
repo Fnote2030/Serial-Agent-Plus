@@ -689,6 +689,71 @@ body {
   min-width: 0;
 }
 
+/* ---- 复制分体按键（左主键大份 + 右▾小份展开选项），风格仿 Copilot "新建聊天" ---- */
+.copy-log-split {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+/* 两块之间无缝拼接：左块右侧圆角抹平，右块左侧圆角抹平，外缘保持整体圆角 */
+.copy-log-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.copy-log-more {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  padding: 0 6px;
+  min-width: 0;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.copy-log-more[aria-expanded='true'] {
+  background: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.12));
+}
+
+/* 固定定位脱离各层 overflow 裁剪；top/left 由脚本按锚点按钮与视口边界计算：
+   视口内放得下就贴在按钮下方（最顶层），下方空间不足则翻到上方，上下都不足则钳制在视口内 */
+.copy-log-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1000;
+  min-width: 190px;
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+  border-radius: 6px;
+  background: var(--vscode-editorWidget-background, #252526);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+}
+
+.copy-log-menu.hidden {
+  display: none;
+}
+
+.copy-log-menu-item {
+  padding: 5px 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-foreground);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.copy-log-menu-item:hover {
+  background: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.12));
+}
+
 .options-bar {
   flex-wrap: wrap;
   padding: 2px 0 8px;
@@ -747,7 +812,8 @@ body {
   padding: 8px 10px;
   margin-bottom: 4px;
   border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.25));
-  border-radius: 8px;
+  /* 与下方日志区外框（.content-wrapper）同一圆角，保持视觉一致 */
+  border-radius: 10px;
   background: var(--vscode-editorWidget-background, rgba(30, 30, 30, 0.06));
   font-size: 11px;
   color: var(--vscode-descriptionForeground);
@@ -786,6 +852,35 @@ body {
 .advanced-title-btn {
   flex: none;
   font-weight: 400;
+}
+
+/* 自动保存日志区：行内表单 + 目录行（只读输入框 + 浏览按钮） */
+.autosave-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+
+.autosave-row .option-item {
+  margin-bottom: 0;
+}
+
+.autosave-dir-input {
+  flex: 1;
+  min-width: 120px;
+  padding: 2px 6px;
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.35));
+  border-radius: 4px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font-size: 11px;
+  opacity: 0.9;
+}
+
+.autosave-dir-input::placeholder {
+  opacity: 0.6;
 }
 
 .trigger-row-delete {

@@ -101,7 +101,17 @@
   const logSearchInput = /** @type {HTMLInputElement} */ (document.getElementById('log-search'));
   const freezeBtn = document.getElementById('btn-freeze');
   const copyLogBtn = document.getElementById('btn-copy-log');
+  const copyLogMoreBtn = document.getElementById('btn-copy-log-more');
+  const copyLogMenu = document.getElementById('copy-log-menu');
+  const copyAllBtn = document.getElementById('btn-copy-all');
+  const copyVisibleBtn = document.getElementById('btn-copy-visible');
+  const copyRawHexBtn = document.getElementById('btn-copy-raw-hex');
   const saveLogBtn = document.getElementById('btn-save-log');
+  const saveLogMoreBtn = document.getElementById('btn-save-log-more');
+  const saveLogMenu = document.getElementById('save-log-menu');
+  const saveAllBtn = document.getElementById('btn-save-all');
+  const saveVisibleBtn = document.getElementById('btn-save-visible');
+  const saveRawHexBtn = document.getElementById('btn-save-raw-hex');
 
   /** @type {HTMLTextAreaElement | null} */
   const sendInput = /** @type {HTMLTextAreaElement} */ (document.getElementById('send-input'));
@@ -141,6 +151,13 @@
   const sequenceList = document.getElementById('sequence-list');
   const sequenceRunBtn = document.getElementById('btn-sequence-run');
   const sequenceCycleInput = /** @type {HTMLInputElement | null} */ (document.getElementById('seq-cycle'));
+
+  // 自动保存日志（按监视器配置）
+  const autoSaveEnabledInput = /** @type {HTMLInputElement | null} */ (document.getElementById('autosave-enabled'));
+  const autoSaveEveryInput = /** @type {HTMLInputElement | null} */ (document.getElementById('autosave-every-lines'));
+  const autoSaveClearInput = /** @type {HTMLInputElement | null} */ (document.getElementById('autosave-clear-after'));
+  const autoSaveDirInput = /** @type {HTMLInputElement | null} */ (document.getElementById('autosave-dir-input'));
+  const autoSaveBrowseBtn = document.getElementById('btn-autosave-browse');
 
   // ---- 面板 i18n（高级显示面板；语言由扩展按 serialagent-plus.language 推送）----
   const PanelI18n = /** @type {any} */ (window).PanelI18n;
@@ -215,8 +232,11 @@
   let pendingPort = ''; // updatePorts 到达前保留的目标端口（如恢复的配置）
 
   /**
+   * 日志桶的扁平存储：文本与类型分平行数组（避免逐行对象开销），head 之前的条目是已淘汰死区，
+   * evicted 记录累计淘汰数（绝对下标 = evicted + 相对偏移，压缩数组不影响该语义）
+   * @typedef {{ texts: string[]; kinds: boolean[]; head: number; bytes: number; evicted: number }} LogStore
    * @typedef {{ id: string; enabled: boolean; hex: boolean; trigger: string; reply: string; delayMs: number }} TriggerRule
-   * @typedef {{ logEntries: LogEntry[]; logEntriesBytes: number; sendHistory: string[];
+   * @typedef {{ log: LogStore; sendHistory: string[];
    *             sendDraft: string; connected: boolean; pendingSendAfterConnect: boolean;
    *             rxCount: number; txCount: number; statusText: string; statusConnected: boolean;
    *             statusPort: string; statusBaud: number; statusParity: string;
@@ -225,6 +245,7 @@
    *             triggers: TriggerRule[];
    *             sequences: SequenceRow[];
    *             quickCommands: QuickCommand[];
+   *             autoSave: { enabled: boolean; everyLines: number; directory: string; clearAfterSave: boolean };
    *             sequenceRunning: boolean;
    *             sequenceLoop: boolean;
    *             configDrawerOpen: boolean; advancedOpen: boolean; historyOpen: boolean;
@@ -290,10 +311,48 @@
     });
   }
 
+  /** @returns {LogStore} */
+  function createLogStore() {
+    return { texts: [], kinds: [], head: 0, bytes: 0, evicted: 0 };
+  }
+
+  /** 清空日志存储（物理存储与累计淘汰计数一起归零） */
+  function resetLogStore(log) {
+    log.texts = [];
+    log.kinds = [];
+    log.head = 0;
+    log.bytes = 0;
+    log.evicted = 0;
+  }
+
+  /** 死区过大时压缩数组；逻辑绝对下标由 evicted 承担，不受物理偏移影响 */
+  function compactLogStore(log) {
+    if (log.head >= log.texts.length) {
+      log.texts = [];
+      log.kinds = [];
+      log.head = 0;
+      return;
+    }
+    if (log.head >= 1024 && log.head * 2 >= log.texts.length) {
+      log.texts = log.texts.slice(log.head);
+      log.kinds = log.kinds.slice(log.head);
+      log.head = 0;
+    }
+  }
+
+  /** 删除已不存在的监视器对应的桶，释放其日志/配置/终端状态 */
+  function pruneRemovedBuckets(nextMonitors) {
+    const alive = new Set(nextMonitors.map((m) => m.id));
+    for (const id of Object.keys(buckets)) {
+      if (alive.has(id)) { continue; }
+      resetLogStore(buckets[id].log);
+      delete buckets[id];
+    }
+  }
+
   function defaultBucket() {
     return {
-      logEntries: [],
-      logEntriesBytes: 0,
+      log: createLogStore(),
       sendHistory: [],
       sendDraft: '',
       config: null,
@@ -301,6 +360,7 @@
       triggers: [],
       sequences: [],
       quickCommands: [],
+      autoSave: { enabled: false, everyLines: 500, directory: '', clearAfterSave: false },
       sequenceRunning: false,
       sequenceLoop: false,
       configDrawerOpen: false,
@@ -393,6 +453,7 @@
 
   function saveState() {
     vscode.setState({
+      monitorId: activeMonitorId,
       sendText: sendInput?.value || '',
       hexSend: optHexSend?.checked || false,
       autoScroll: optAutoScroll?.checked || false,
@@ -780,6 +841,7 @@
     if (open) {
       renderTriggerList();
       renderSequenceList();
+      renderAutoSaveSection();
     }
   }
 
@@ -1219,6 +1281,48 @@
     mutateSequenceRows(() => []);
   }
 
+  // ---- 自动保存日志（每监视器配置；收集/写文件在宿主侧）----
+
+  /** 按当前监视器配置渲染自动保存区（高级面板展开时调用；输入中不覆盖行数框） */
+  function renderAutoSaveSection() {
+    if (!autoSaveEnabledInput) { return; }
+    const cfg = activeBucket().autoSave;
+    autoSaveEnabledInput.checked = cfg.enabled;
+    autoSaveClearInput.checked = cfg.clearAfterSave;
+    if (document.activeElement !== autoSaveEveryInput) {
+      autoSaveEveryInput.value = String(cfg.everyLines || 500);
+    }
+    if (document.activeElement !== autoSaveDirInput) {
+      autoSaveDirInput.value = cfg.directory || '';
+    }
+  }
+
+  /** 从 DOM 收集并上送当前监视器的自动保存配置 */
+  function collectAutoSaveConfig() {
+    if (!autoSaveEnabledInput || !activeMonitorId) { return; }
+    const everyLines = Math.max(1, Math.min(100000, parseInt(autoSaveEveryInput.value, 10) || 500));
+    const cfg = {
+      enabled: autoSaveEnabledInput.checked,
+      everyLines,
+      directory: (autoSaveDirInput?.value || '').trim(),
+      clearAfterSave: autoSaveClearInput?.checked ?? false,
+    };
+    activeBucket().autoSave = cfg;
+    vscode.postMessage({ type: 'saveAutoSaveConfig', monitorId: activeMonitorId, config: cfg });
+  }
+
+  function bindAutoSaveActions() {
+    autoSaveEnabledInput?.addEventListener('change', collectAutoSaveConfig);
+    autoSaveClearInput?.addEventListener('change', collectAutoSaveConfig);
+    autoSaveEveryInput?.addEventListener('change', collectAutoSaveConfig);
+    autoSaveBrowseBtn?.addEventListener('click', () => {
+      if (!activeMonitorId) { return; }
+      // 先落盘当前表单（浏览对话框期间表单值有效），再请求宿主弹出文件夹选择
+      collectAutoSaveConfig();
+      vscode.postMessage({ type: 'chooseAutoSaveDir', monitorId: activeMonitorId });
+    });
+  }
+
   /** 运行/停止按钮文字与配色随运行状态（语言切换时同样经此刷新） */
   function updateSequenceRunButton() {
     if (!sequenceRunBtn) { return; }
@@ -1241,6 +1345,7 @@
   }
 
   function bindAdvancedActions() {
+    bindAutoSaveActions();
     advancedDisplayBtn?.addEventListener('click', () => {
       const open = displayAdvancedPanel?.classList.contains('hidden') ?? false;
       setAdvancedPanelOpen(open);
@@ -1308,40 +1413,72 @@
     clearBtn?.addEventListener('click', () => {
       vscode.postMessage({ type: 'clearLog', monitorId: activeMonitorId });
       const bucket = bucketFor(activeMonitorId);
-      bucket.logEntries = [];
-      bucket.logEntriesBytes = 0;
+      resetLogStore(bucket.log);
       // 无换行的 RX（文本模式下收到的 HEX 数据）停留在实时行，清屏时一并清掉
       bucket.terminal = { liveLine: '', buffer: '', caret: 0, deviceLine: null };
       renderLogArea(true);
     });
 
     copyLogBtn?.addEventListener('click', async () => {
-      const visibleLog = getVisibleLogText();
-      if (!visibleLog.length) {
-        return;
-      }
-      try {
-        await navigator.clipboard.writeText(visibleLog);
-      } catch {
-        const range = document.createRange();
-        if (logArea) {
-          range.selectNodeContents(logArea);
-          const selection = window.getSelection();
-          selection?.removeAllRanges();
-          selection?.addRange(range);
-          document.execCommand('copy');
-          selection?.removeAllRanges();
-        }
-      }
+      await copyLogText(getAllLogText());
+    });
+    copyLogMoreBtn?.addEventListener('click', () => {
+      toggleCopyLogMenu();
+    });
+    copyAllBtn?.addEventListener('click', async () => {
+      toggleCopyLogMenu(false);
+      await copyLogText(getAllLogText());
+    });
+    copyVisibleBtn?.addEventListener('click', async () => {
+      toggleCopyLogMenu(false);
+      await copyLogText(getVisibleLogText());
+    });
+    copyRawHexBtn?.addEventListener('click', () => {
+      toggleCopyLogMenu(false);
+      // 原始字节在宿主侧（manager hex 环形缓冲）：复制动作由扩展宿主完成
+      vscode.postMessage({ type: 'copyRawHex', monitorId: activeMonitorId });
     });
 
     saveLogBtn?.addEventListener('click', () => {
-      // monitorId 用于默认文件名与文件头部的串口信息
+      // 主键：保存全部日志数据（monitorId 用于默认文件名与文件头部的串口信息）
       vscode.postMessage({
         type: 'saveLogToFile',
         monitorId: activeMonitorId,
-        lines: activeBucket().logEntries.map((entry) => entry.text.trimEnd()),
+        lines: getAllLogTexts().map((text) => text.trimEnd()),
       });
+    });
+    saveLogMoreBtn?.addEventListener('click', () => {
+      toggleSaveLogMenu();
+    });
+    saveAllBtn?.addEventListener('click', () => {
+      toggleSaveLogMenu(false);
+      saveLogBtn?.click();
+    });
+    saveVisibleBtn?.addEventListener('click', () => {
+      toggleSaveLogMenu(false);
+      // 日志区当前渲染的内容（受渲染行数上限/搜索过滤影响）
+      vscode.postMessage({
+        type: 'saveLogToFile',
+        monitorId: activeMonitorId,
+        lines: getVisibleLogTexts().map((text) => text.trimEnd()),
+      });
+    });
+    saveRawHexBtn?.addEventListener('click', () => {
+      toggleSaveLogMenu(false);
+      // 原始字节在宿主侧：保存动作（含文件对话框）由扩展宿主完成
+      vscode.postMessage({ type: 'saveRawHexToFile', monitorId: activeMonitorId });
+    });
+    document.addEventListener('click', (event) => {
+      // 菜单外部点击收起（按钮自身点击由 toggle 处理）
+      const target = /** @type {Node} */ (event.target);
+      if (copyLogMenu && !copyLogMenu.classList.contains('hidden')
+        && !copyLogMenu.contains(target) && !copyLogMoreBtn?.contains(target)) {
+        toggleCopyLogMenu(false);
+      }
+      if (saveLogMenu && !saveLogMenu.classList.contains('hidden')
+        && !saveLogMenu.contains(target) && !saveLogMoreBtn?.contains(target)) {
+        toggleSaveLogMenu(false);
+      }
     });
   }
 
@@ -1972,16 +2109,26 @@
       return;
     }
     const payload = hexSend ? text : unescapeSendText(text);
-    vscode.postMessage({ type: 'sendData', monitorId, text: payload, hexSend, lineEnding: lineEndingSelect?.value || 'none' });
-
+    // 回显文本同时交给宿主存入回放环：切换监视器后再切回时快照仍包含手动发送回显
+    let echoText = '';
     if (monitorId === activeMonitorId && optEcho?.checked) {
       const tsPrefix = optTimestamp?.checked ? `${formatLogTimestamp()} ` : '';
       if (hexSend) {
-        appendLogEntry(`${tsPrefix}TX HEX>> ${normalizeHexInput(payload)}`, 'echo', monitorId);
+        echoText = `${tsPrefix}TX HEX>> ${normalizeHexInput(payload)}`;
       } else {
-        const body = payload.split('\n').map((line) => `${tsPrefix}TX>> ${line}`).join('\n');
-        appendLogEntry(body, 'echo', monitorId);
+        echoText = payload.split('\n').map((line) => `${tsPrefix}TX>> ${line}`).join('\n');
       }
+    }
+    vscode.postMessage({
+      type: 'sendData',
+      monitorId,
+      text: payload,
+      hexSend,
+      lineEnding: lineEndingSelect?.value || 'none',
+      echoText,
+    });
+    if (echoText) {
+      appendLogEntry(echoText, 'echo', monitorId);
     }
 
     const historyIndex = bucket.sendHistory.indexOf(text);
@@ -2048,20 +2195,23 @@
     });
   }
 
-  /** 追加日志到指定监视器的桶（默认当前激活监视器） */
+  /** 追加日志到当前激活监视器的桶（每个视口只保留自己正在看的那份日志；其余监视器切回时按快照回放） */
   function appendLogEntry(text, kind, monitorId) {
-    const bucket = bucketFor(monitorId || activeMonitorId);
-    bucket.logEntries.push({ text, kind });
-    bucket.logEntriesBytes += utf8ByteLength(text);
+    if ((monitorId || activeMonitorId) !== activeMonitorId) { return; }
+    const bucket = activeBucket();
+    const log = bucket.log;
+    log.texts.push(text);
+    log.kinds.push(kind === 'echo');
+    log.bytes += utf8ByteLength(text);
     // 总字节数上限（Buffer KB 配置），从最旧端丢弃（至少保留最新一条）。
     // 累计淘汰数供增量渲染对齐 DOM 头部：淘汰数与新增数交织时，
     // "consumed - length" 的净差无法还原真实淘汰量（会把新行吞掉不渲染）
-    bucket.evictedCount = (bucket.evictedCount || 0);
-    while (bucket.logEntries.length > 1 && bucket.logEntriesBytes > logRenderBytesLimit()) {
-      bucket.logEntriesBytes -= utf8ByteLength(bucket.logEntries[0].text);
-      bucket.logEntries.shift();
-      bucket.evictedCount += 1;
+    while (log.texts.length - log.head > 1 && log.bytes > logRenderBytesLimit()) {
+      log.bytes -= utf8ByteLength(log.texts[log.head]);
+      log.head += 1;
+      log.evicted += 1;
     }
+    compactLogStore(log);
     scheduleRender(); // 增量渲染（冻结/选中时内部跳过，数据静默累积）
   }
 
@@ -2096,6 +2246,7 @@
   const logEntriesContainer = document.createElement('div');
   const liveLineDiv = document.createElement('div');
   liveLineDiv.className = 'log-line rx-live-line';
+  // consumed：下一条待渲染条目在桶内的绝对下标（含已淘汰条目）
   let domRenderState = { bucketId: '', consumed: 0, filter: '' };
   let renderRafPending = false;
 
@@ -2112,8 +2263,7 @@
   }
 
   function renderEntriesIncremental() {
-    const bucket = activeBucket();
-    const entries = bucket.logEntries;
+    const log = activeBucket().log;
     if (
       domRenderState.bucketId !== activeMonitorId
       // 过滤视图必须走全量：增量路径直接追加原始条目，且 DOM 头节点与
@@ -2126,36 +2276,41 @@
       renderLogArea(true); // 桶切换 / 过滤 / 结构异常：退回全量（受 RENDER_CAP 保护）
       return;
     }
-    // 字节上限淘汰最旧条目：按累计淘汰数对齐 DOM 头部。
-    // domRenderState.consumed 是"已渲染条目的桶内绝对下标（含已淘汰）"：
-    // 淘汰只移动下标不改变数量语义；新增行始终位于 consumed 之后，
-    // 按桶的累计淘汰计数裁头即可，避免"新增+淘汰同帧"时把新行吞掉
-    const evicted = domRenderState.evictedBase - (bucket.evictedCount || 0);
-    if (evicted > 0) {
-      let toRemove = Math.min(evicted, logEntriesContainer.children.length);
-      while (toRemove-- > 0) {
-        logEntriesContainer.removeChild(logEntriesContainer.firstChild);
+    const retained = log.texts.length - log.head;
+    const newCount = log.evicted + retained;
+    const cap = renderLineCap();
+    if (cap === Infinity) {
+      // logRenderLines=0（渲染全部桶内行）时没有 cap 裁头兜底：DOM 头部已被
+      // 数据桶淘汰的行必须随淘汰删除，否则会永久滞留 DOM（无界增长）。
+      // DOM 行的绝对下标区间为 [consumed - children.length, consumed)（增量路径连续追加）
+      const firstAbs = domRenderState.consumed - logEntriesContainer.children.length;
+      const stale = log.evicted - firstAbs;
+      if (stale > 0) {
+        let toRemove = Math.min(stale, logEntriesContainer.children.length);
+        while (toRemove-- > 0) {
+          logEntriesContainer.removeChild(logEntriesContainer.firstChild);
+        }
       }
-      domRenderState.evictedBase = bucket.evictedCount || 0;
     }
-    if (domRenderState.consumed < entries.length + (bucket.evictedCount || 0)) {
-      const cap = renderLineCap();
-      // consumed 与桶下标对齐：第 i 条（绝对）在 entries[i - evictedCount]
-      const newCount = entries.length + (bucket.evictedCount || 0);
-      const start = cap === Infinity ? domRenderState.consumed : Math.max(domRenderState.consumed, newCount - cap);
+    if (domRenderState.consumed < newCount) {
+      // consumed 与桶下标对齐：绝对下标 i 的物理位置 = head + (i - evicted)。
+      // consumed 落后于 evicted（单帧大量行 / 淘汰先于渲染）时从 evicted 起步，
+      // 避免物理下标落到已淘汰死区读到 undefined
+      const start = cap === Infinity
+        ? Math.max(domRenderState.consumed, log.evicted)
+        : Math.max(domRenderState.consumed, log.evicted, newCount - cap);
       const fragment = document.createDocumentFragment();
       for (let i = start; i < newCount; i++) {
-        const entry = entries[i - (bucket.evictedCount || 0)];
+        const phys = log.head + (i - log.evicted);
         const line = document.createElement('div');
-        line.className = entry.kind === 'echo' ? 'log-line log-echo' : 'log-line';
-        line.textContent = entry.text;
+        line.className = log.kinds[phys] ? 'log-line log-echo' : 'log-line';
+        line.textContent = log.texts[phys];
         fragment.appendChild(line);
       }
       logEntriesContainer.appendChild(fragment);
       domRenderState.consumed = newCount;
     }
     // 渲染上限裁头
-    const cap = renderLineCap();
     while (cap !== Infinity && logEntriesContainer.children.length > cap) {
       logEntriesContainer.removeChild(logEntriesContainer.firstChild);
     }
@@ -2203,25 +2358,36 @@
     logEntriesContainer.innerHTML = '';
 
     // 只渲染最近 N 行（renderLineCap；0 = 全量），完整数据在桶中
-    const visibleEntries = getVisibleEntries();
+    const log = activeBucket().log;
     const cap = renderLineCap();
-    const renderEntries = cap === Infinity ? visibleEntries : visibleEntries.slice(-cap);
     const fragment = document.createDocumentFragment();
-    renderEntries.forEach((entry) => {
+    const appendRow = (phys) => {
       const line = document.createElement('div');
-      line.className = entry.kind === 'echo' ? 'log-line log-echo' : 'log-line';
-      line.textContent = entry.text;
+      line.className = log.kinds[phys] ? 'log-line log-echo' : 'log-line';
+      line.textContent = log.texts[phys];
       fragment.appendChild(line);
-    });
+    };
+    const retained = log.texts.length - log.head;
+    const total = log.evicted + retained;
+    if (activeLogFilter) {
+      const matched = [];
+      for (let phys = log.head; phys < log.texts.length; phys++) {
+        if (log.texts[phys].toLowerCase().includes(activeLogFilter)) { matched.push(phys); }
+      }
+      const first = cap === Infinity ? 0 : Math.max(0, matched.length - cap);
+      for (let i = first; i < matched.length; i++) { appendRow(matched[i]); }
+    } else {
+      const skip = cap === Infinity ? 0 : Math.max(0, retained - cap);
+      for (let phys = log.head + skip; phys < log.texts.length; phys++) { appendRow(phys); }
+    }
     logEntriesContainer.appendChild(fragment);
     logArea.appendChild(logEntriesContainer);
     updateLiveLine();
 
     domRenderState = {
       bucketId: activeMonitorId,
-      // consumed = 已渲染的桶内绝对下标（含已淘汰条目）；evictedBase = 重建时的累计淘汰数
-      consumed: activeBucket().logEntries.length + (activeBucket().evictedCount || 0),
-      evictedBase: activeBucket().evictedCount || 0,
+      // consumed = 已渲染的桶内绝对下标（含已淘汰条目）
+      consumed: total,
       filter: activeLogFilter,
     };
     updateEmptyState();
@@ -2233,16 +2399,134 @@
     }
   }
 
-  function getVisibleEntries() {
-    const logEntries = activeBucket().logEntries;
-    if (!activeLogFilter) {
-      return logEntries;
+  /** 日志区当前渲染的文本列表：与 renderLogArea 一致，先按搜索过滤，再只保留最近 renderLineCap() 行 */
+  function getVisibleLogTexts() {
+    const log = activeBucket().log;
+    const out = [];
+    for (let phys = log.head; phys < log.texts.length; phys++) {
+      const text = log.texts[phys];
+      if (!activeLogFilter || text.toLowerCase().includes(activeLogFilter)) { out.push(text); }
     }
-    return logEntries.filter((entry) => entry.text.toLowerCase().includes(activeLogFilter));
+    const cap = renderLineCap();
+    return out.length > cap ? out.slice(out.length - cap) : out;
   }
 
   function getVisibleLogText() {
-    return getVisibleEntries().map((entry) => entry.text).join('\n');
+    return getVisibleLogTexts().join('\n');
+  }
+
+  /** 当前日志桶的全部文本列表（不受渲染行数上限/搜索过滤影响） */
+  function getAllLogTexts() {
+    const log = activeBucket().log;
+    return log.texts.slice(log.head);
+  }
+
+  /** 全量日志文本：整个日志桶（不受渲染行数上限/搜索过滤影响） */
+  function getAllLogText() {
+    return getAllLogTexts().join('\n');
+  }
+
+  /** 复制文本：优先 Clipboard API，失败回退 execCommand（webview 权限差异兜底） */
+  async function copyLogText(text) {
+    if (!text.length) { return; }
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const range = document.createRange();
+      if (logArea) {
+        range.selectNodeContents(logArea);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        document.execCommand('copy');
+        selection?.removeAllRanges();
+      }
+    }
+  }
+
+  /** 摆放分体键菜单：position: fixed 以 webview 视口为基准，不受各层 overflow 裁剪。
+   * 按优先级挑选完整落在视口内的位置：右下（首选，左缘与按钮左缘对齐、向右下延伸）
+   * → 左下（右侧越界时改与按钮右缘对齐）→ 右上（下方越界时翻到按钮上方）→ 左上；
+   * 四个方向都放不下时钳制在视口内（菜单自身 max-height + 滚动，始终完整可见）。*/
+  function positionSplitMenu(menu, moreBtn) {
+    const margin = 4;
+    const gap = 2;
+    const anchorRect = moreBtn.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+
+    const belowTop = anchorRect.bottom + gap;
+    const aboveTop = anchorRect.top - gap - menuRect.height;
+    const rightLeft = anchorRect.left;
+    const leftLeft = anchorRect.right - menuRect.width;
+    const candidates = [
+      { left: rightLeft, top: belowTop }, // 右下（首选）
+      { left: leftLeft, top: belowTop },  // 右下放不下：与按钮右缘对齐向左下展开
+      { left: rightLeft, top: aboveTop }, // 下方放不下：向右上展开
+      { left: leftLeft, top: aboveTop },  // 左上
+    ];
+    const fits = (pos) => pos.left >= margin
+      && pos.left + menuRect.width <= viewportWidth - margin
+      && pos.top >= margin
+      && pos.top + menuRect.height <= viewportHeight - margin;
+    const chosen = candidates.find(fits);
+    let left;
+    let top;
+    if (chosen) {
+      left = chosen.left;
+      top = chosen.top;
+    } else {
+      // 没有完整可见的候选：仍优先保持向下（下方放不下且上方放得下才向上），横向钳制在视口内
+      top = belowTop + menuRect.height <= viewportHeight - margin || aboveTop < margin
+        ? Math.min(belowTop, viewportHeight - menuRect.height - margin)
+        : aboveTop;
+      left = rightLeft + menuRect.width <= viewportWidth - margin ? rightLeft : leftLeft;
+      left = Math.max(margin, Math.min(left, viewportWidth - menuRect.width - margin));
+      top = Math.max(margin, top);
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  /** 视口尺寸/滚动变化时让已打开的菜单跟随锚点按钮（仍保证留在视口内） */
+  function repositionOpenSplitMenus() {
+    if (copyLogMenu && copyLogMoreBtn && !copyLogMenu.classList.contains('hidden')) {
+      positionSplitMenu(copyLogMenu, copyLogMoreBtn);
+    }
+    if (saveLogMenu && saveLogMoreBtn && !saveLogMenu.classList.contains('hidden')) {
+      positionSplitMenu(saveLogMenu, saveLogMoreBtn);
+    }
+  }
+  window.addEventListener('resize', repositionOpenSplitMenus);
+  document.addEventListener('scroll', repositionOpenSplitMenus, true);
+
+  /** 菜单开合（复制/保存共用）：next 缺省翻转；先移除 hidden 再量尺寸定位 */
+  function toggleSplitMenu(menu, moreBtn, open) {
+    if (!menu || !moreBtn) { return; }
+    const next = open === undefined ? menu.classList.contains('hidden') : open;
+    if (next) {
+      // 相互互斥：打开一个收起另一个
+      const other = menu === copyLogMenu ? saveLogMenu : copyLogMenu;
+      const otherBtn = menu === copyLogMenu ? saveLogMoreBtn : copyLogMoreBtn;
+      other?.classList.add('hidden');
+      otherBtn?.setAttribute('aria-expanded', 'false');
+      menu.classList.remove('hidden');
+      positionSplitMenu(menu, moreBtn);
+    } else {
+      menu.classList.add('hidden');
+    }
+    moreBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+  }
+
+  /** 复制选项菜单开合 */
+  function toggleCopyLogMenu(open) {
+    toggleSplitMenu(copyLogMenu, copyLogMoreBtn, open);
+  }
+
+  /** 保存选项菜单开合 */
+  function toggleSaveLogMenu(open) {
+    toggleSplitMenu(saveLogMenu, saveLogMoreBtn, open);
   }
 
   function updateEmptyState() {
@@ -2383,13 +2667,14 @@
 
       case 'logLines': {
         if (!message.monitorId || !Array.isArray(message.lines)) { break; }
-        // 时间戳跟随"该行所属监视器"的配置（而非当前标签的复选框）：
-        // 周期发送在后台监视器上运行时，切走标签也能正确盖时间戳
-        const cfg = bucketFor(message.monitorId).config;
-        const useTs = cfg ? !!cfg.showTimestamp : !!optTimestamp?.checked;
-        for (const line of message.lines) {
-          const text = useTs ? `${formatLogTimestamp()} ${line}` : line;
-          appendLogEntry(text, message.kind === 'echo' ? 'echo' : 'text', message.monitorId);
+        // 只接收当前显示监视器的日志（切换瞬间在途的旧监视器日志直接丢弃）
+        if (message.monitorId !== activeMonitorId) { break; }
+        // 宿主已统一打点时间戳并只下发一份最终显示文本
+        for (let i = 0; i < message.lines.length; i++) {
+          const line = message.lines[i];
+          if (typeof line === 'string') {
+            appendLogEntry(line, message.kind === 'echo' ? 'echo' : 'text', message.monitorId);
+          }
         }
         break;
       }
@@ -2516,18 +2801,17 @@
 
       case 'terminalState': {
         if (!message.monitorId || !message.state) { break; }
+        // 只为当前显示的监视器保留实时行状态（其余监视器切回时由快照的 terminal 字段恢复）
+        if (message.monitorId !== activeMonitorId) { break; }
         bucketFor(message.monitorId).terminal = message.state;
-        if (message.monitorId === activeMonitorId) {
-          scheduleRender(); // 大流量下终端快照频繁，rAF 合并到每帧一次
-        }
+        scheduleRender(); // 大流量下终端快照频繁，rAF 合并到每帧一次
         break;
       }
 
       case 'clearScreen': {
         if (!message.monitorId) { break; }
         const bucket = bucketFor(message.monitorId);
-        bucket.logEntries = [];
-        bucket.logEntriesBytes = 0;
+        resetLogStore(bucket.log);
         // 仅当清屏发生在当前显示的监视器时才重建视图（否则只是静默清桶）
         if (message.monitorId === activeMonitorId) {
           renderLogArea(true);
@@ -2594,6 +2878,7 @@
           }
         }
         applyMonitors(message.monitors);
+        pruneRemovedBuckets(message.monitors);
         break;
       }
 
@@ -2617,14 +2902,12 @@
       }
 
       case 'periodicTick': {
-        // 宿主定时器的一拍：回显（历史由宿主统一维护后经 sendHistorySync 广播）
+        // 宿主定时器的一拍：回显（时间戳已在发送时刻由宿主打点，跨进程不再偏移）
         const id = message.monitorId;
         if (!id || typeof message.text !== 'string') { break; }
         if (message.echo) {
           const payload = typeof message.payload === 'string' ? message.payload : message.text;
-          const cfg = bucketFor(id).config;
-          const useTs = cfg ? !!cfg.showTimestamp : !!optTimestamp?.checked;
-          const tsPrefix = useTs ? `${formatLogTimestamp()} ` : '';
+          const tsPrefix = typeof message.tsPrefix === 'string' ? message.tsPrefix : '';
           const body = message.hexSend
             ? `${tsPrefix}TX HEX>> ${normalizeHexInput(payload)}`
             : `${tsPrefix}TX>> ${payload}`;
@@ -2644,22 +2927,44 @@
         break;
       }
 
+      case 'autoSaveConfigSync': {
+        // 任一视口修改自动保存配置后同步所有视口（按监视器分桶）
+        if (!message.monitorId || !message.config || typeof message.config !== 'object') { break; }
+        const bucket = bucketFor(message.monitorId);
+        bucket.autoSave = message.config;
+        if (message.monitorId === activeMonitorId) {
+          renderAutoSaveSection();
+        }
+        break;
+      }
+
+      case 'autoSaveDirPicked': {
+        // 文件夹选择结果：写入表单并上送配置（本视口发起，只回这个视口）
+        if (message.monitorId !== activeMonitorId || typeof message.directory !== 'string') { break; }
+        if (autoSaveDirInput) { autoSaveDirInput.value = message.directory; }
+        collectAutoSaveConfig();
+        break;
+      }
+
       case 'monitorSnapshot': {
-        // 宿主回放该监视器已产生的日志与终端状态：两个视口显示一致
+        // 宿主回放当前显示监视器已产生的日志与终端状态：两个视口显示一致。
+        // 快速切换时旧监视器的在途快照直接丢弃（只保留当前显示的那一份日志）
         const id = message.monitorId;
-        if (!id) { break; }
+        if (!id || id !== activeMonitorId) { break; }
         const bucket = bucketFor(id);
+        const log = bucket.log;
+        resetLogStore(log);
         const entries = Array.isArray(message.entries) ? message.entries : [];
-        bucket.logEntries = entries
-          .filter((entry) => entry && typeof entry.text === 'string')
-          .map((entry) => ({ text: entry.text, kind: entry.kind === 'echo' ? 'echo' : 'text' }));
-        bucket.logEntriesBytes = bucket.logEntries.reduce((sum, entry) => sum + utf8ByteLength(entry.text), 0);
+        for (const entry of entries) {
+          if (!entry || typeof entry.text !== 'string') { continue; }
+          log.texts.push(entry.text);
+          log.kinds.push(entry.kind === 'echo');
+          log.bytes += utf8ByteLength(entry.text);
+        }
         if (message.terminal && typeof message.terminal === 'object') {
           bucket.terminal = message.terminal;
         }
-        if (id === activeMonitorId) {
-          renderLogArea(true);
-        }
+        renderLogArea(true);
         break;
       }
 
@@ -2690,8 +2995,7 @@
       case 'clearLog': {
         const id = message.monitorId || activeMonitorId;
         const bucket = bucketFor(id);
-        bucket.logEntries = [];
-        bucket.logEntriesBytes = 0;
+        resetLogStore(bucket.log);
         bucket.rxCount = 0;
         bucket.txCount = 0;
         // 实时行也属于日志显示内容：不带换行的 RX 不能残留
@@ -2758,6 +3062,13 @@
             }
           }
           applyMonitors(message.monitors, { restore: true });
+          pruneRemovedBuckets(message.monitors);
+        }
+        // 自动保存配置按监视器补水（restoreState 随 payload 下发）；只补给仍存在的监视器
+        if (message.autoSave && typeof message.autoSave === 'object') {
+          for (const [id, cfg] of Object.entries(message.autoSave)) {
+            if (cfg && typeof cfg === 'object' && buckets[id]) { buckets[id].autoSave = cfg; }
+          }
         }
         renderQuickCommands();
         if (message.options && typeof message.options === 'object') {
@@ -2832,6 +3143,7 @@
     // 切换标签时放弃标题行未完成的重命名（输入框属于上一个监视器）
     titleRenameActive = false;
     // 保存当前发送框草稿与表单配置到旧桶
+    const previousActiveId = activeMonitorId;
     if (activeMonitorId) {
       flushTriggerEdits(); // 防抖窗口内的触发编辑先落盘（此时 activeMonitorId 还是旧监视器）
       flushSequenceEdits(); // 顺序发送行同理
@@ -2839,8 +3151,18 @@
       if (sendInput) { oldBucket.sendDraft = sendInput.value; }
       oldBucket.config = collectCurrentConfig();
     }
+    // 每个视口只保留当前显示监视器的日志与实时行：切走后立即释放旧监视器的这份数据，
+    // 切回时再向宿主重新请求历史快照（宿主只把日志定向推给正在显示它的视口）
+    if (previousActiveId && previousActiveId !== id) {
+      const oldBucket = bucketFor(previousActiveId);
+      resetLogStore(oldBucket.log);
+      oldBucket.terminal = { liveLine: '', buffer: '', caret: 0, deviceLine: null };
+      oldBucket.snapshotRequested = false;
+    }
     // 周期发送定时器在宿主侧跨标签继续跑；勾选状态由宿主 periodicState 广播到所有视口
     activeMonitorId = id;
+    // 告知宿主本视口当前显示的监视器（宿主据此只推送这个监视器的日志）
+    if (id) { vscode.postMessage({ type: 'setActiveMonitor', monitorId: id }); }
     const bucket = bucketFor(id);
     // 面板展开状态按监视器分桶：
     // - webview 重载恢复（restore）：以当前视口 DOM 为基准，沿用重载前的展开状态
@@ -2904,10 +3226,13 @@
     if (displayAdvancedPanel && !displayAdvancedPanel.classList.contains('hidden')) {
       renderTriggerList();
       renderSequenceList();
+      renderAutoSaveSection();
     }
     updateSequenceRunButton();
     syncSequenceLoopUi();
     requestMonitorSnapshot(id);
+    // 面板绑定关系持久化到 webview state：重启后由 WebviewPanelSerializer 恢复时读取
+    saveState();
   }
 
   /** 首次查看某监视器时向宿主请求日志/终端快照（保证两个视口的日志区一致） */

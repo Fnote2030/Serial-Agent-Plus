@@ -70,9 +70,14 @@ See the extension docs for the VSIX and build-from-source steps:
 
 **The extension generates the MCP config automatically**: on first activation it writes
 the `serialagent-plus` entry into the user-level `mcp.json` (an existing old-shaped entry
-is migrated once to the form below; afterwards it stays idempotent and never touches
-other entries). Usually no manual step is needed — install the extension, open VS Code,
-and the AI client discovers `serialagent-plus` right away.
+is upgraded in place to the form below; afterwards it stays idempotent and never touches
+other entries). Handling of a missing entry depends on the VS Code version: older
+versions (< 1.148, no managed MCP migration) always write it back; newer versions
+(≥ 1.148, where the MCP management can migrate file-based configs into the managed
+store) inject **once** — if you later delete the entry manually, or VS Code migrates it,
+the extension will not write it back — so no duplicate entries pile up. Usually no
+manual step is needed — install the extension, open VS Code, and the AI client
+discovers `serialagent-plus` right away.
 
 If manual configuration is required (for example the entry did not appear, the client
 does not support the user-level `mcp.json`, or you use another client), **stdio is the
@@ -180,7 +185,7 @@ pins the port — not recommended with multiple windows).
 
 ## Two Deliverables
 
-Two artifacts ship from one source repository with a shared version, **1.0.0**:
+Two artifacts ship from one source repository with a shared version, **1.1.0**:
 
 | Deliverable | Package / ID | Artifact |
 | --- | --- | --- |

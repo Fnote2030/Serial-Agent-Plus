@@ -30,6 +30,17 @@ describe('panel i18n strings', () => {
     expect(zh).toEqual(en);
   });
 
+  it('keeps split copy/save menu labels free of parenthetical hints', () => {
+    expect(STRINGS['zh-cn'].copyAllLog).toBe('复制');
+    expect(STRINGS['zh-cn'].copyRawHex).toBe('复制原始数据');
+    expect(STRINGS['zh-cn'].saveAllLog).toBe('保存');
+    expect(STRINGS['zh-cn'].saveRawHex).toBe('保存原始数据');
+    expect(STRINGS.en.copyAllLog).toBe('Copy');
+    expect(STRINGS.en.copyRawHex).toBe('Copy raw data');
+    expect(STRINGS.en.saveAllLog).toBe('Save');
+    expect(STRINGS.en.saveRawHex).toBe('Save raw data');
+  });
+
   it('translates the trigger section and falls back to en / key name', () => {
     expect(t('zh-cn', 'triggerSection')).toBe('触发发送');
     expect(t('en', 'triggerSection')).toBe('Trigger Send');

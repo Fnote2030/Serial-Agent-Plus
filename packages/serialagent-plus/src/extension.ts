@@ -40,12 +40,50 @@ function updateStatusBarAggregate(): void {
   statusBarItem.backgroundColor = undefined;
 }
 
-/** 上下文键 serialagent-plus.monitorN：控制编辑器标题下拉里"Monitor N"项按已分配序号显示 */
-function syncMonitorContextKeys(): void {
-  const used = new Set(monitorHost.list().map((m) => m.index));
-  for (let i = 1; i <= 10; i++) {
-    void vscode.commands.executeCommand('setContext', `serialagent-plus.monitor${i}`, used.has(i));
+/** 上下文键 serialagent-plus.monitorN：控制编辑器标题下拉里"Monitor N"项按已分配序号显示；
+ * serialagent-plus.monitorNOpen：该监视器已展开在编辑器区（下拉里换用 ✓ 变体，
+ * 与原生"启用预览编辑器"的 ✓ 语义对应）。
+ * setContext 是异步广播：只在实际变化时写入，避免同键 false/true 竞态乱序。
+ * 模块级缓存在 Reload（扩展宿主重启）后残留，而宿主重启会清空实际上下文——
+ * activate 时强制重写一遍（缓存初值不可信） */
+const _contextKeyCache = new Map<string, boolean>();
+
+function setContextKey(key: string, value: boolean, force = false): void {
+  if (!force && _contextKeyCache.get(key) === value) { return; }
+  _contextKeyCache.set(key, value);
+  void vscode.commands.executeCommand('setContext', key, value);
+}
+
+function syncMonitorContextKeys(force = false): void {
+  const infos = monitorHost.list();
+  const used = new Set(infos.map((m) => m.index));
+  // 打开状态以工作台 tab 模型为准（onDidDispose 晚到不会让刚关闭的标签继续带 ✓）
+  const openIds = serialPanelProviderRef ? serialPanelProviderRef.editorOpenMonitorIds() : [];
+  const openByIndex = new Map<number, boolean>();
+  for (const mid of openIds) {
+    const info = infos.find((m) => m.id === mid);
+    if (info) { openByIndex.set(info.index, true); }
   }
+  for (let i = 1; i <= 10; i++) {
+    setContextKey(`serialagent-plus.monitor${i}`, used.has(i), force);
+    // ✓ 变体的显隐 = 该监视器是否已展开在编辑器区（真实状态）
+    setContextKey(`serialagent-plus.monitor${i}Open`, openByIndex.get(i) === true, force);
+  }
+  // 下拉菜单"新增监视器"项的可见性：满 10 个时隐藏（与侧边栏 + 按钮禁用同规则）
+  setContextKey('serialagent-plus.monitorLimitReached', infos.length >= 10, force);
+}
+
+/**
+ * 上下文键 serialagent-plus.langZh：贡献式菜单的标题是静态声明（无法运行时改），
+ * 中英两个标题变体各占一条菜单目、用本键互斥显隐——借原生菜单"条目按状态
+ * 动态显隐"的机制模拟按语言显示（auto = 跟随 VS Code 显示语言）。
+ */
+function syncLanguageContextKey(force = false): void {
+  const setting = vscode.workspace.getConfiguration('serialagent-plus').get<string>('language', 'auto');
+  const lang = setting === 'zh-cn' || setting === 'en'
+    ? setting
+    : (vscode.env.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en');
+  setContextKey('serialagent-plus.langZh', lang === 'zh-cn', force);
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -72,7 +110,8 @@ export function activate(context: vscode.ExtensionContext) {
     }
   });
   context.subscriptions.push(monitorHost);
-  syncMonitorContextKeys();
+  syncMonitorContextKeys(true);
+  syncLanguageContextKey(true);
 
   // 多窗口监视器同步：窗口聚焦时从共享存储刷新（他窗的增删/重命名即时可见；
   // 保存侧由注册表按监视器 id 合并 + 删除墓碑，杜绝整份覆盖他窗变更）
@@ -138,7 +177,14 @@ export function activate(context: vscode.ExtensionContext) {
     // <用户数据目录>/User/globalStorage/<扩展id>，向上两级即 User 目录）：
     // 稳定版 / Insiders / VSCodium / 便携模式通吃，不做平台路径猜测
     const mcpJsonDir = path.resolve(context.globalStorageUri.fsPath, '..', '..');
-    ensureMcpJsonBootstrap({ logger: bridgeOutputChannel, userDir: mcpJsonDir });
+    // state 传 globalState：一次性写入标记；vscodeVersion 决定缺失条目的处理规则
+    // （低于 1.148 无托管迁移 → 始终自愈写回；新版 → 尊重删除/迁移）
+    ensureMcpJsonBootstrap({
+      logger: bridgeOutputChannel,
+      userDir: mcpJsonDir,
+      state: context.globalState,
+      vscodeVersion: vscode.version,
+    });
   } catch (err) {
     bridgeOutputChannel.appendLine(
       `[Serial Agent Plus MCP] stdio bootstrap failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -147,6 +193,23 @@ export function activate(context: vscode.ExtensionContext) {
 
   const provider = new SerialPanelProvider(context, monitorHost, () => { updateStatusBarAggregate(); }, bridgeOutputChannel);
   serialPanelProviderRef = provider;
+  // 编辑器面板开/关时刷新上下文键（下拉菜单"已在编辑器区"变体依赖 monitorNOpen）
+  provider.onEditorPanelsChanged = () => { syncMonitorContextKeys(); };
+  // 标签关闭/移动即时反映到下拉菜单的 ✓ 标记：onDidDispose 在标签关闭时可能晚于
+  // 用户再次展开菜单，订阅工作台标签/组事件兜底（任何标签布局变化都同步）。
+  // 同时把 tab 模型变化交给 provider：记录当前激活的监视器，原生拆分新建空编辑器组时把该监视器标签移入新组
+  // （表现为"右移/左移/上移/下移"而不是再复制一份视图；拖动 / 移动到其他编辑器组由工作台原生完成）
+  context.subscriptions.push(
+    vscode.window.tabGroups.onDidChangeTabGroups((event) => {
+      provider.handleTabModelChanged(event.opened);
+      syncMonitorContextKeys();
+    }),
+    vscode.window.tabGroups.onDidChangeTabs((event) => {
+      provider.handleTabModelChanged(undefined, event.closed);
+      syncMonitorContextKeys();
+    }),
+  );
+  provider.handleTabModelChanged();
   // 面板未打开时（如仅经 MCP bridge 连接）也保证日志缓冲上限来自工作区设置
   provider.handleLogBufferConfigChange();
   // 快捷指令默认共用（quickCommandsScope=shared）：全局键为空时从第一个非空
@@ -162,8 +225,14 @@ export function activate(context: vscode.ExtensionContext) {
   bridgeServer.setOnUiClear((monitorId) => {
     provider.clearMonitorLog(monitorId);
   });
-  // 重启后恢复上次在编辑器区打开的监视器面板（在 bridge 启动前恢复，避免抢焦点）
-  provider.restoreEditorPanels();
+  // 编辑器区面板随 VS Code 编辑器布局持久化（官方机制）：布局由工作台原子落盘，
+  // 关闭标签即从布局移除，重启后不再恢复已关闭的面板；serializer 只负责重建内容，
+  // 绑定的监视器 id 从 webview 内 setState 的 blob 读取
+  context.subscriptions.push(
+    vscode.window.registerWebviewPanelSerializer(SerialPanelProvider.panelViewType, {
+      deserializeWebviewPanel: (panel, state) => provider.deserializePanel(panel, state),
+    }),
+  );
   // 上次保存的串口配置：设备已不在则重置端口；按设置决定是否自动连接（默认关闭）
   void provider.restoreSavedConnections();
   bridgeServer.start().then(() => {
@@ -240,39 +309,62 @@ export function activate(context: vscode.ExtensionContext) {
     }),
   );
 
+  const openInTab = async () => {
+    // 下拉菜单末尾项：Quick Pick 提供名称/连接状态等更详细的信息后打开到编辑器区
+    const infos = monitorHost.list();
+    const items = infos.map((info) => ({
+      label: `$(${info.connected ? 'plug' : 'debug-disconnect'}) ${info.index}=${info.name}`,
+      description: info.connected ? `Connected · ${info.port} @ ${info.baudRate}` : 'Disconnected',
+      id: info.id,
+    }));
+    const picked = await vscode.window.showQuickPick(items, {
+      placeHolder: 'Serial Monitors',
+      matchOnDescription: true,
+    });
+    if (picked) {
+      provider.openMonitorInEditor(picked.id);
+    }
+  };
   context.subscriptions.push(
-    vscode.commands.registerCommand('serialagent-plus.openInTab', async () => {
-      // 下拉菜单末尾项：Quick Pick 提供名称/连接状态等更详细的信息后打开到编辑器区
-      const infos = monitorHost.list();
-      const items = infos.map((info) => ({
-        label: `$(${info.connected ? 'plug' : 'debug-disconnect'}) ${info.index}=${info.name}`,
-        description: info.connected ? `Connected · ${info.port} @ ${info.baudRate}` : 'Disconnected',
-        id: info.id,
-      }));
-      const picked = await vscode.window.showQuickPick(items, {
-        placeHolder: 'Serial Monitors',
-        matchOnDescription: true,
-      });
-      if (picked) {
-        provider.openMonitorInEditor(picked.id);
-      }
-    }),
+    vscode.commands.registerCommand('serialagent-plus.openInTab', openInTab),
+    vscode.commands.registerCommand('serialagent-plus.openInTabZh', openInTab),
   );
 
-  // 编辑器选项卡栏下拉"Monitor N"项：按序号展开对应监视器（可见性由 serialagent-plus.monitorN 上下文键控制）
+  // 编辑器选项卡栏下拉"Monitor N"项：按序号展开对应监视器（可见性由 serialagent-plus.monitorN 上下文键控制）。
+  // 每序号注册中英两个命令（标题不同，行为一致）：菜单里两条目按 langZh 上下文键互斥显隐，
+  // 模拟原生菜单的按语言显示（贡献点标题静态，无法运行时改）
+  const openMonitorByIndex = (idx: number) => {
+    const info = monitorHost.list().find((m) => m.index === idx);
+    if (info) {
+      provider.openMonitorInEditor(info.id);
+    } else {
+      vscode.window.showWarningMessage(`[Serial Agent Plus] Monitor ${idx} does not exist`);
+    }
+  };
   for (let index = 1; index <= 10; index++) {
     const idx = index;
     context.subscriptions.push(
-      vscode.commands.registerCommand(`serialagent-plus.openMonitor${idx}`, () => {
-        const info = monitorHost.list().find((m) => m.index === idx);
-        if (info) {
-          provider.openMonitorInEditor(info.id);
-        } else {
-          vscode.window.showWarningMessage(`[Serial Agent Plus] Monitor ${idx} does not exist`);
-        }
-      }),
+      vscode.commands.registerCommand(`serialagent-plus.openMonitor${idx}`, () => openMonitorByIndex(idx)),
+      vscode.commands.registerCommand(`serialagent-plus.openMonitor${idx}Zh`, () => openMonitorByIndex(idx)),
+      // "已在编辑器区"变体：标题区分打开状态，行为一致（已打开则前置）
+      vscode.commands.registerCommand(`serialagent-plus.openMonitor${idx}Open`, () => openMonitorByIndex(idx)),
+      vscode.commands.registerCommand(`serialagent-plus.openMonitor${idx}ZhOpen`, () => openMonitorByIndex(idx)),
     );
   }
+
+  // 下拉菜单"新增监视器"项：创建并直接在编辑器区打开（遵守 monitorOpenTarget 分组设置）
+  const createMonitorInEditor = () => {
+    if (!monitorHost.registry.canCreate()) {
+      vscode.window.showWarningMessage('[Serial Agent Plus] Monitor limit reached (10)');
+      return;
+    }
+    const created = monitorHost.createMonitor();
+    provider.openMonitorInEditor(created.id);
+  };
+  context.subscriptions.push(
+    vscode.commands.registerCommand('serialagent-plus.createMonitorInEditor', createMonitorInEditor),
+    vscode.commands.registerCommand('serialagent-plus.createMonitorInEditorZh', createMonitorInEditor),
+  );
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((event) => {
@@ -302,6 +394,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
       if (event.affectsConfiguration('serialagent-plus.language')) {
         provider.handleLanguageChange();
+        syncLanguageContextKey();
       }
     }),
   );

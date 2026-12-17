@@ -161,7 +161,10 @@ describe('MonitorHost HEX receive routing', () => {
   it('keeps MCP TX echo working while HEX mode is active', () => {
     (host.runtime(monitorId)!.manager as any).injectTxLog('41 42', true);
 
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['MCP TX HEX>> 41 42'], kind: 'echo' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'logLines', monitorId, kind: 'echo', timestamped: true,
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] MCP TX HEX>> 41 42$/)],
+    }));
   });
 
   it('flushes the pending HEX line when a complete message line arrives', () => {
@@ -210,7 +213,10 @@ describe('MonitorHost trigger-mode send', () => {
 
     vi.advanceTimersByTime(500);
     expect(writes).toEqual(['AT+START']);
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['TRIGGER>> AT+START'], kind: 'echo' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'logLines', monitorId, kind: 'echo', timestamped: true,
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] TRIGGER>> AT\+START$/)],
+    }));
   });
 
   it('ignores disabled rules and rules without trigger or reply', () => {
@@ -252,7 +258,10 @@ describe('MonitorHost trigger-mode send', () => {
 
     // 0x5A 0xA5 经 fake 端口 toString('utf8') 后 0xA5 成为替换符
     expect(writes).toEqual([Buffer.from('5AA5', 'hex').toString('utf8')]);
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['TRIGGER HEX>> 5A A5'], kind: 'echo' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'logLines', monitorId, kind: 'echo',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] TRIGGER HEX>> 5A A5$/)],
+    }));
   });
 
   it('matches text triggers while in HEX display mode by decoding the received bytes', () => {
@@ -301,12 +310,18 @@ describe('MonitorHost sequence send', () => {
 
     // 第一行立即发送；SEQ>> 前缀与手动/触发区分（0xAA 经 fake 端口 toString('utf8') 后为替换符）
     expect(writes).toEqual([Buffer.from('AA', 'hex').toString('utf8')]);
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ HEX>> AA'], kind: 'echo' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'logLines', monitorId, kind: 'echo', timestamped: true,
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] SEQ HEX>> AA$/)],
+    }));
     expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: true });
 
     vi.advanceTimersByTime(300); // 第一行延时
     expect(writes).toEqual([Buffer.from('AA', 'hex').toString('utf8'), 'second']);
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ>> second'], kind: 'echo' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'logLines', monitorId, kind: 'echo', timestamped: true,
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] SEQ>> second$/)],
+    }));
 
     vi.advanceTimersByTime(200); // 第二行延时后序列结束
     expect(events).toContainEqual({ type: 'sequenceState', monitorId, running: false });
@@ -347,7 +362,10 @@ describe('MonitorHost sequence send', () => {
   it('echoes SEQ>> for click-to-send single rows and ignores empty data', () => {
     host.sendSequenceRow(monitorId, 'AT+Z', false);
     expect(writes).toEqual(['AT+Z']);
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ>> AT+Z'], kind: 'echo' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'logLines', monitorId, kind: 'echo',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] SEQ>> AT\+Z$/)],
+    }));
 
     host.sendSequenceRow(monitorId, '   ', false);
     expect(writes).toEqual(['AT+Z']);
@@ -357,7 +375,10 @@ describe('MonitorHost sequence send', () => {
     host.sendSequenceRow(monitorId, 'AT\\r\\n', false);
     expect(writes).toEqual(['AT\r\n']);
     // 回显保持用户输入原文（不展开转义）
-    expect(events).toContainEqual({ type: 'logLines', monitorId, lines: ['SEQ>> AT\\r\\n'], kind: 'echo' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'logLines', monitorId, kind: 'echo',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\.\d{3}\] SEQ>> AT\\r\\n$/)],
+    }));
 
     host.setTriggers(monitorId, [{
       id: 't1', enabled: true, hex: false, trigger: 'BOOT', reply: 'OK\\nBYE', delayMs: 0, comment: '',

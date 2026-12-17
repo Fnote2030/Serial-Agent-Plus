@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -29,8 +30,10 @@ const DEFAULT_BAUDRATES = [
 
 const MAX_SEND_HISTORY = 20;
 const MAX_SERIAL_PROFILES = 10;
-/** 编辑器区已打开监视器面板的持久化键（重启后恢复） */
-const OPEN_PANELS_KEY = 'openEditorMonitors';
+/** 原生拆分新建空编辑器组后，等待"新组被激活"事件到齐再移入监视器的延时 */
+const SPLIT_FILL_DELAY_MS = 50;
+/** 等待"新组被激活"通知的重试上限（防止通知晚于定时器到达时漏处理） */
+const SPLIT_FILL_MAX_ATTEMPTS = 10;
 
 interface SerialProfile {
   id: string;
@@ -51,9 +54,36 @@ interface LogSnapshotEntry {
 }
 
 interface LogRing {
-  entries: LogSnapshotEntry[];
+  texts: string[];
+  /** 与 texts 平行：true = 发送回显（echo），false = 普通日志 */
+  kinds: boolean[];
+  /** 已淘汰条目保留在数组头部作为死区，避免 shift 整体搬移 */
+  head: number;
   bytes: number;
 }
+
+interface AutoSaveBuffer {
+  lines: string[];
+  /** 已丢弃/已冲刷条目保留在数组头部作为死区，避免 shift 整体搬移 */
+  head: number;
+  bytes: number;
+}
+
+/** 单个监视器的自动保存配置（workspaceState 按监视器 id 存放；路径属本机，不入 globalState） */
+export interface AutoSaveConfig {
+  enabled: boolean;
+  /** 每接收 N 行追加写入一次（1–100000） */
+  everyLines: number;
+  /** 保存目录（空 = 未指定） */
+  directory: string;
+  /** 每次追加写入后是否清屏 */
+  clearAfterSave: boolean;
+}
+
+const AUTO_SAVE_CONFIG_KEY = 'autoSaveConfig';
+const AUTO_SAVE_LINES_MIN = 1;
+const AUTO_SAVE_LINES_MAX = 100000;
+const AUTO_SAVE_LINES_DEFAULT = 500;
 
 export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewType = 'serialagent-plus.serialPanel';
@@ -62,11 +92,47 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
   private _view?: vscode.WebviewView;
   /** 编辑器区面板注册表：panel → 绑定的 monitorId（空串 = 未指定，默认第一个） */
   private readonly _panels = new Map<vscode.WebviewPanel, string>();
+  /** panel → 创建时捕获的 webview：面板销毁后访问 panel.webview 会抛 "Webview is disposed" */
+  private readonly _panelWebviews = new WeakMap<vscode.WebviewPanel, vscode.Webview>();
+  /** tab 模型中最近处于激活状态的监视器标签（原生拆分新建空组后据此把它移入新组） */
+  private _lastActiveTabMonitorId = '';
+  private _lastActiveTabGroup: vscode.TabGroup | undefined;
+  /** 原生拆分刚建出、等待移入监视器的空编辑器组 */
+  private _pendingEmptyGroups: vscode.TabGroup[] = [];
+  private _splitFillTimer: ReturnType<typeof setTimeout> | undefined;
+  private _splitFillAttempts = 0;
   private readonly _portAutoRefresh: PortAutoRefresh;
   /** 每监视器最近一次广播的 UI 状态（新视口打开时随 restoreState 下发） */
   private readonly _uiStates = new Map<string, Record<string, unknown>>();
   /** 每监视器日志区显示内容（新视口打开时回放，保证两个视口日志一致） */
   private readonly _logRings = new Map<string, LogRing>();
+  /**
+   * 每个 webview 当前显示的监视器（webview 切换标签时上报）。
+   * 日志类消息只定向发给正在显示该监视器的视口：每个视口内存里只保留一份（当前监视器的）日志。
+   */
+  private readonly _webviewActiveMonitor = new Map<vscode.Webview, string>();
+  /** 每监视器自动保存配置（workspaceState 持久化，内存缓存） */
+  private _autoSaveConfigs = new Map<string, AutoSaveConfig>();
+  /** 已被工作台 tab 模型确认过存在的面板：只有确认过的面板在 tab 模型里消失才算“已关闭” */
+  private readonly _panelsSeenInTabs = new WeakSet<vscode.WebviewPanel>();
+  /** 每监视器自动保存待写缓冲（独立于显示 LogRing，阈值触发后 flush 追加写入） */
+  private readonly _autoSaveBuffers = new Map<string, AutoSaveBuffer>();
+  /** 待写缓冲被按字节裁剪丢弃的行数（flush 时在分隔段注明，数据完整性对用户透明） */
+  private readonly _autoSaveDropped = new Map<string, number>();
+  /** 自动保存写失败已提示过的监视器（每会话每监视器只提示一次，避免通知轰炸） */
+  private readonly _autoSaveErrorNotified = new Set<string>();
+  /** 编辑器面板开/关回调（extension 侧刷新 monitorNOpen 上下文键） */
+  public onEditorPanelsChanged: (() => void) | null = null;
+  /** 每监视器 flush 串行链：appendFile 异步期间新行/重试可能并发入队，必须按序落盘 */
+  private readonly _autoSaveFlushChains = new Map<string, Promise<void>>();
+  /** 每监视器本会话已写过头的文件路径集合（每个新按日文件只写一段分隔块） */
+  private readonly _autoSaveHeaderWritten = new Map<string, Set<string>>();
+  /**
+   * 自动保存"会话"标记（每监视器）：从关闭到启动（勾选启用/窗口启动恢复/换目录）
+   * 算一个新会话，会话内首次追加写入先落一段分隔块，与之前的自动保存日志分开。
+   * 分隔块里的时间是"启用自动保存的时刻"（会话开始时间），不是首次写入时刻。
+   */
+  private readonly _autoSaveSessions = new Map<string, { startedAt: string; writtenFiles: Set<string> }>();
   /** 上次保存的端口是否已校验（每次会话只做一次：运行中拔插不清配置，重插后仍可用同一端口） */
   private _savedPortChecked = false;
 
@@ -82,6 +148,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         this.postMessage({ type: 'updatePorts', ports });
       },
     );
+    this._loadAutoSaveConfigs();
   }
 
   /** MonitorHost 事件 → 组播到所有视口（侧边栏 + 编辑器面板） */
@@ -113,6 +180,34 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         for (const id of [...this._logRings.keys()]) {
           if (!alive.has(id)) { this._logRings.delete(id); }
         }
+        for (const id of [...this._uiStates.keys()]) {
+          if (!alive.has(id)) { this._uiStates.delete(id); }
+        }
+        // 自动保存：死监视器的待写缓冲同步收尾写入（带头），连同全部状态一起清理
+        for (const id of [...this._autoSaveBuffers.keys()]) {
+          if (!alive.has(id)) {
+            const pending = this._autoSaveBuffers.get(id);
+            const session = this._autoSaveSessions.get(id);
+            this._autoSaveBuffers.delete(id);
+            this._autoSaveErrorNotified.delete(id);
+            this._autoSaveFlushChains.delete(id);
+            this._autoSaveSessions.delete(id);
+            this._autoSaveDropped.delete(id);
+            if (pending && pending.lines.length - pending.head > 0 && this._autoSaveFilePath(id)) {
+              const file = this._autoSaveFilePath(id);
+              const chunks: string[] = [];
+              if (session && !session.writtenFiles.has(file)) {
+                chunks.push(this._buildAutoSaveDivider(id, session.startedAt));
+              }
+              chunks.push(...pending.lines.slice(pending.head));
+              void fsp.appendFile(file, `${chunks.join('\n')}\n`, { encoding: 'utf8' }).catch(() => { /* 收尾写入失败静默 */ });
+            }
+          }
+        }
+        if (this._autoSaveConfigs.size !== [...this._autoSaveConfigs.keys()].filter((id) => alive.has(id)).length) {
+          this._autoSaveConfigs = new Map([...this._autoSaveConfigs].filter(([id]) => alive.has(id)));
+          void this._context.workspaceState.update(AUTO_SAVE_CONFIG_KEY, Object.fromEntries(this._autoSaveConfigs));
+        }
         for (const [panel, mid] of [...this._panels]) {
           if (mid && !alive.has(mid)) {
             panel.dispose();
@@ -133,25 +228,45 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         });
         this._onStatusChange(event.connected, event.port, event.baudRate);
         break;
-      case 'logLines':
-        for (const line of event.lines) {
-          this._appendLogRing(event.monitorId, this._prefixTimestamp(event.monitorId, line), event.kind);
+      case 'logLines': {
+        // 时间戳前缀只加一次：显示环、webview 视口与自动保存文件共用同一行内容
+        // （此前 webview 会再加一次导致屏显双重时间戳，与文件内容有差异）。
+        // SEQ/TRIGGER/MCP 等由宿主在发送时刻打好时间戳的回显（timestamped）原样使用，
+        // 避免这里再补一次造成双重时间戳
+        const prefixed = event.timestamped
+          ? event.lines
+          : event.lines.map((line) => this._prefixTimestamp(event.monitorId, line));
+        for (const line of prefixed) {
+          this._appendLogRing(event.monitorId, line, event.kind);
         }
-        this.postMessage({ type: 'logLines', monitorId: event.monitorId, lines: event.lines, kind: event.kind });
+        // 自动保存只统计接收/系统行（kind=text），TX/触发/顺序等发送回显（echo）不计入
+        if (event.kind === 'text' && prefixed.length > 0) {
+          this._autoSaveCollect(event.monitorId, prefixed);
+        }
+        // 时间戳已在宿主侧加好：只广播一份最终显示文本（不再同时带原始行与带前缀行），
+        // 且只发给当前正在显示该监视器的视口（其余视口切换回来时按回放环补发快照）
+        this._postLogMessage(event.monitorId, {
+          type: 'logLines',
+          monitorId: event.monitorId,
+          lines: prefixed,
+          kind: event.kind,
+        });
         break;
+      }
       case 'terminalState':
-        this.postMessage({ type: 'terminalState', monitorId: event.monitorId, state: event.state });
+        // 实时行只属于当前显示该监视器的视口（其余视口切回时由快照的 terminal 恢复）
+        this._postLogMessage(event.monitorId, { type: 'terminalState', monitorId: event.monitorId, state: event.state });
         break;
       case 'counters':
         this.postMessage({ type: 'updateCounters', monitorId: event.monitorId, rx: event.rx, tx: event.tx });
         break;
       case 'error':
         this._appendLogRing(event.monitorId, `[ERROR] ${event.message}`, 'echo');
-        this.postMessage({ type: 'appendError', monitorId: event.monitorId, message: event.message });
+        this._postLogMessage(event.monitorId, { type: 'appendError', monitorId: event.monitorId, message: event.message });
         break;
       case 'clearScreen':
         this._clearLogRing(event.monitorId);
-        this.postMessage({ type: 'clearScreen', monitorId: event.monitorId });
+        this._postLogMessage(event.monitorId, { type: 'clearScreen', monitorId: event.monitorId });
         break;
       case 'terminalConnectRequest': {
         // 终端在未连接时按键：按该监视器当前配置发起连接，连接成功后由 host 排空待发字节
@@ -174,11 +289,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         // manager 已由 host 统一应用，这里按新上限裁剪回放环并推送所有 webview
         const limit = event.kb * 1024;
         for (const ring of this._logRings.values()) {
-          while (ring.entries.length > 1 && ring.bytes > limit) {
-            const oldest = ring.entries.shift();
-            if (!oldest) { break; }
-            ring.bytes -= Buffer.byteLength(oldest.text, 'utf8');
-          }
+          this._trimLogRing(ring, limit);
         }
         this.postMessage({ type: 'updateLogBuffer', logBufferKB: event.kb, logRenderLines: this._readLogRenderLines() });
         break;
@@ -187,25 +298,27 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         this.postMessage({ type: 'sequenceState', monitorId: event.monitorId, running: event.running });
         break;
       case 'periodicTick': {
+        // 周期发送回显的时间戳在发送时刻由宿主打好（event.tsPrefix）：显示环与
+        // 视口显示共用同一份前缀，保证回放与实时看到的完全一致
+        const tsPrefix = typeof event.tsPrefix === 'string'
+          ? event.tsPrefix
+          : this._timestampPrefix(event.monitorId);
         if (event.echo) {
           // 周期发送回显行也进日志环：新视口回放时与已有视口一致
           // 时间戳在行首、HEX 发送用 TX HEX>> 与文本发送区分
           const echoBody = event.hexSend
             ? `TX HEX>> ${normalizeHexInput(event.payload)}`
             : `TX>> ${event.payload}`;
-          this._appendLogRing(
-            event.monitorId,
-            this._prefixTimestamp(event.monitorId, echoBody),
-            'echo',
-          );
+          this._appendLogRing(event.monitorId, `${tsPrefix}${echoBody}`, 'echo');
         }
-        this.postMessage({
+        this._postLogMessage(event.monitorId, {
           type: 'periodicTick',
           monitorId: event.monitorId,
           text: event.text,
           payload: event.payload,
           hexSend: event.hexSend,
           echo: event.echo,
+          tsPrefix,
         });
         // 发送历史由宿主统一维护（节拍内文本不变时不写全局状态、不广播）
         const meta = this._host.registry.get(event.monitorId);
@@ -224,8 +337,17 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
 
   dispose(): void {
     this._portAutoRefresh.dispose();
+    if (this._splitFillTimer) {
+      clearTimeout(this._splitFillTimer);
+      this._splitFillTimer = undefined;
+    }
+    this._pendingEmptyGroups = [];
+    this._splitFillAttempts = 0;
+    this._lastActiveTabMonitorId = '';
+    this._lastActiveTabGroup = undefined;
     for (const d of this._webviewDisposables.values()) { d.dispose(); }
     this._webviewDisposables.clear();
+    this._webviewActiveMonitor.clear();
   }
 
   public resolveWebviewView(
@@ -233,18 +355,26 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     _context: vscode.WebviewViewResolveContext,
     _token: vscode.CancellationToken,
   ) {
+    const webview = webviewView.webview;
+    if (this._view && this._view.webview !== webview) {
+      this._webviewActiveMonitor.delete(this._view.webview);
+    }
     this._view = webviewView;
 
-    webviewView.webview.options = {
+    webview.options = {
       enableScripts: true,
       localResourceRoots: [this._context.extensionUri],
     };
-    webviewView.webview.html = this._getHtmlForWebview(webviewView.webview);
+    webview.html = this._getHtmlForWebview(webview);
 
-    this._initializeView(webviewView.webview);
+    this._initializeView(webview);
 
     webviewView.onDidChangeVisibility(() => {
       this._updatePortRefreshVisibility();
+    });
+    webviewView.onDidDispose?.(() => {
+      this._webviewActiveMonitor.delete(webview);
+      if (this._view === webviewView) { this._view = undefined; }
     });
     if (webviewView.visible) {
       this._updatePortRefreshVisibility();
@@ -253,15 +383,17 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
 
   public resolveWebviewPanel(panel: vscode.WebviewPanel, monitorId?: string): void {
     const boundMonitorId = monitorId ?? '';
+    const webview = panel.webview;
+    this._panelWebviews.set(panel, webview);
     this._panels.set(panel, boundMonitorId);
-    panel.webview.options = {
+    webview.options = {
       enableScripts: true,
       localResourceRoots: [this._context.extensionUri],
     };
     // 面板视图：隐藏标签栏管理组件（仅展示绑定的监视器）
-    panel.webview.html = this._getHtmlForWebview(panel.webview, !!boundMonitorId);
+    webview.html = this._getHtmlForWebview(webview, !!boundMonitorId);
 
-    this._initializeView(panel.webview, boundMonitorId || undefined);
+    this._initializeView(webview, boundMonitorId || undefined);
 
     panel.onDidChangeViewState(() => {
       this._updatePortRefreshVisibility();
@@ -271,49 +403,14 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     }
 
     panel.onDidDispose(() => {
-      this._panels.delete(panel);
-      // 撤销该面板 webview 的消息监听并从持有表移除：否则 Map 累积已销毁的
-      // webview（含监听器闭包及捕获的 provider）造成整会话泄漏
-      this._webviewDisposables.get(panel.webview)?.dispose();
-      this._webviewDisposables.delete(panel.webview);
-      this._persistOpenPanels();
-      this._updatePortRefreshVisibility();
+      this._forgetPanel(panel);
+      // 下拉菜单"已在编辑器区"变体依赖 monitorNOpen 上下文键
+      this.onEditorPanelsChanged?.();
     });
 
     if (boundMonitorId) {
       this._refreshPanelTitle(panel, boundMonitorId);
-      this._persistOpenPanels();
-    }
-  }
-
-  /** 记录当前在编辑器区打开的监视器（重启后恢复；只保存绑定了监视器的面板） */
-  private _persistOpenPanels(): void {
-    const entries = [...this._panels.entries()]
-      .filter(([, id]) => !!id)
-      .map(([panel, id]) => ({ id, viewColumn: panel.viewColumn as number | undefined }));
-    void this._context.workspaceState?.update(OPEN_PANELS_KEY, entries);
-  }
-
-  /** 重启后恢复上次在编辑器区打开的监视器（不抢焦点，列号失效时回退当前组） */
-  public restoreEditorPanels(): void {
-    const saved = this._context.workspaceState?.get<Array<{ id?: unknown; viewColumn?: unknown }>>(
-      OPEN_PANELS_KEY,
-      [],
-    ) ?? [];
-    const groupCount = vscode.window.tabGroups?.all?.length ?? 0;
-    const openIds = new Set([...this._panels.values()]);
-    for (const entry of saved) {
-      const monitorId = typeof entry?.id === 'string' ? entry.id : '';
-      if (!monitorId || openIds.has(monitorId) || !this._host.registry.get(monitorId)) {
-        continue;
-      }
-      const savedColumn = typeof entry.viewColumn === 'number' ? entry.viewColumn : 0;
-      // 只有列号仍落在现有编辑器组内才复用，否则回退到当前组（避免凭空多开分组）
-      const viewColumn = savedColumn >= 1 && savedColumn <= groupCount
-        ? (savedColumn as vscode.ViewColumn)
-        : vscode.ViewColumn.Active;
-      this._createPanel(monitorId, { viewColumn, preserveFocus: true });
-      openIds.add(monitorId);
+      this.onEditorPanelsChanged?.();
     }
   }
 
@@ -407,6 +504,229 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     this.resolveWebviewPanel(panel, monitorId);
   }
 
+  /** Tab 输入是否为本扩展的监视器面板（workbench 内部 viewType 带 mainThreadWebview- 前缀，两种都认） */
+  private _isMonitorTabInput(input: unknown): boolean {
+    if (!input || typeof input !== 'object') { return false; }
+    const viewType = (input as { viewType?: unknown }).viewType;
+    if (typeof viewType !== 'string') { return false; }
+    const own = SerialPanelProvider.panelViewType;
+    return viewType === own || viewType.endsWith(`-${own}`);
+  }
+
+  /**
+   * 当前编辑器区实际打开的监视器 id 集合。
+   * 标签关闭时 onDidDispose 经 RPC 晚到，_panels 会短暂残留已关闭的面板——
+   * 若以它为准则刚关闭的监视器仍被标成已打开；工作台 tab 模型随关闭同步更新，作为权威来源。
+   * 运行环境无 tabGroups API（单测桩）时回退到 _panels。
+   */
+  private _openMonitorIds(): Set<string> {
+    const tabGroups = vscode.window.tabGroups;
+    if (tabGroups && Array.isArray(tabGroups.all)) {
+      // 面板标题固定为 "<index>=<name>"：按序号前缀匹配，重命名瞬间标签未同步也不丢匹配
+      const openIndexes = new Set<number>();
+      for (const group of tabGroups.all) {
+        for (const tab of group.tabs ?? []) {
+          if (!this._isMonitorTabInput(tab.input)) { continue; }
+          const match = /^(\d+)=/.exec(tab.label);
+          if (match) { openIndexes.add(Number(match[1])); }
+        }
+      }
+      const ids = new Set<string>();
+      for (const info of this._host.list()) {
+        if (openIndexes.has(info.index)) { ids.add(info.id); }
+      }
+      for (const [panel, mid] of this._panels) {
+        if (mid && ids.has(mid)) { this._panelsSeenInTabs.add(panel); }
+      }
+      return ids;
+    }
+    return new Set([...this._panels.values()].filter((mid) => !!mid));
+  }
+
+  /** 面板对应的 webview（销毁后的面板再读 panel.webview 会抛 "Webview is disposed"） */
+  private _panelWebview(panel: vscode.WebviewPanel): vscode.Webview | undefined {
+    const stored = this._panelWebviews.get(panel);
+    if (stored) { return stored; }
+    try {
+      return panel.webview;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 撤掉已销毁面板的绑定与消息监听（onDidDispose 与晚到关闭的兜底清理共用） */
+  private _forgetPanel(panel: vscode.WebviewPanel): void {
+    const webview = this._panelWebview(panel);
+    this._panels.delete(panel);
+    this._panelWebviews.delete(panel);
+    if (webview) {
+      this._webviewActiveMonitor.delete(webview);
+      // 撤销该面板 webview 的消息监听并从持有表移除：否则 Map 累积已销毁的
+      // webview（含监听器闭包及捕获的 provider）造成整会话泄漏
+      this._webviewDisposables.get(webview)?.dispose();
+      this._webviewDisposables.delete(webview);
+    }
+    this._updatePortRefreshVisibility();
+  }
+
+  /** 当前编辑器区打开的监视器绑定快照（供上下文键同步：下拉菜单 ✓ 标记的真实状态） */
+  public editorOpenMonitorIds(): string[] {
+    return [...this._openMonitorIds()];
+  }
+
+  /** tab 标签对应的监视器 id（标签标题固定为 "<index>=<name>"，按序号映射回注册表） */
+  private _monitorIdForTab(tab: vscode.Tab): string {
+    if (!this._isMonitorTabInput(tab.input)) { return ''; }
+    const match = /^(\d+)=/.exec(tab.label);
+    if (!match) { return ''; }
+    const index = Number(match[1]);
+    return this._host.list().find((info) => info.index === index)?.id ?? '';
+  }
+
+  /**
+   * 工作台 tab 模型变化时由 extension 调用。
+   * 拖动 / 移动到其他编辑器组由工作台原生完成，这里不关闭任何标签。
+   * VS Code 的原生"拆分编辑器"不复制 webview 面板（编辑器输入是单例），只留下一个空的编辑器组；
+   * 对监视器标签而言"拆分"没有意义（同一监视器不应在两个组里各开一份），
+   * 因此记录拆分前激活的监视器，在新空组被激活后把该标签移入新组（等价于向右/左/上/下移动）。
+   */
+  public handleTabModelChanged(
+    openedGroups?: readonly vscode.TabGroup[],
+    closedTabs?: readonly vscode.Tab[],
+  ): void {
+    const tabGroups = vscode.window.tabGroups;
+    if (!tabGroups || !Array.isArray(tabGroups.all)) { return; }
+    const activeGroup = tabGroups.activeTabGroup;
+    const activeTab = activeGroup?.activeTab;
+    if (activeTab) {
+      const monitorId = this._isMonitorTabInput(activeTab.input) ? this._monitorIdForTab(activeTab) : '';
+      this._lastActiveTabMonitorId = monitorId;
+      this._lastActiveTabGroup = monitorId ? activeGroup : undefined;
+    } else if ((closedTabs ?? []).some((tab) => this._isMonitorTabInput(tab.input))) {
+      // 关闭监视器标签后留下的空组不再当作"拆分前激活的监视器"
+      this._lastActiveTabMonitorId = '';
+      this._lastActiveTabGroup = undefined;
+    }
+    if (!openedGroups || openedGroups.length === 0) { return; }
+    const emptyOpened = openedGroups.filter((group) => (group.tabs?.length ?? 0) === 0);
+    if (emptyOpened.length === 0) { return; }
+    this._pendingEmptyGroups.push(...emptyOpened);
+    if (!this._splitFillTimer) {
+      this._splitFillAttempts = 0;
+      this._scheduleSplitFill();
+    }
+  }
+
+  private _scheduleSplitFill(): void {
+    // 合并事件：新建组与激活新组可能分属两条工作台通知，稍候确认新组已成为激活的空组
+    this._splitFillTimer = setTimeout(() => {
+      this._splitFillTimer = undefined;
+      this._fillSplitGroup();
+    }, SPLIT_FILL_DELAY_MS);
+  }
+
+  /** 原生拆分建出空组后：把拆分前激活的监视器标签移入该组（而不是在新组里再开一份） */
+  private _fillSplitGroup(): void {
+    const pending = this._pendingEmptyGroups.splice(0);
+    if (pending.length === 0) { return; }
+    const tabGroups = vscode.window.tabGroups;
+    if (!tabGroups || !Array.isArray(tabGroups.all)) { return; }
+    const monitorId = this._lastActiveTabMonitorId;
+    if (!monitorId) { return; }
+    const activeGroup = tabGroups.activeTabGroup;
+    const isActiveEmpty = !!activeGroup && pending.includes(activeGroup) && (activeGroup.tabs?.length ?? 0) === 0;
+    if (!isActiveEmpty) {
+      // "新组被激活"的通知可能还没到：待处理空组仍存在且仍为空则稍后重试
+      const stillEmpty = pending.filter((group) => tabGroups.all.includes(group) && (group.tabs?.length ?? 0) === 0);
+      if (stillEmpty.length > 0 && this._splitFillAttempts < SPLIT_FILL_MAX_ATTEMPTS) {
+        this._splitFillAttempts += 1;
+        this._pendingEmptyGroups.push(...stillEmpty);
+        this._scheduleSplitFill();
+      } else {
+        this._splitFillAttempts = 0;
+      }
+      return;
+    }
+    this._splitFillAttempts = 0;
+    void this._moveMonitorTabToGroup(monitorId, activeGroup!);
+  }
+
+  /**
+   * 把拆分前激活的监视器标签从原编辑器组移入新建的空组：
+   * 先关闭原标签（工作台原生关闭，原组若空了由工作台自动收起），再在新组里重建该监视器的面板。
+   * 只认拆分前那个组里的标签，避免误移同一监视器在其他组里的视图。
+   */
+  private async _moveMonitorTabToGroup(monitorId: string, targetGroup: vscode.TabGroup): Promise<void> {
+    const tabGroups = vscode.window.tabGroups;
+    if (!tabGroups || !Array.isArray(tabGroups.all)) { return; }
+    const findTab = (group?: vscode.TabGroup): vscode.Tab | undefined =>
+      group?.tabs?.find((tab) => this._monitorIdForTab(tab) === monitorId);
+    let sourceTab = findTab(this._lastActiveTabGroup);
+    if (!sourceTab) {
+      for (const group of tabGroups.all) {
+        if (group === targetGroup) { continue; }
+        sourceTab = findTab(group);
+        if (sourceTab) { break; }
+      }
+    }
+    if (!sourceTab) { return; }
+    let closed = false;
+    try {
+      closed = await tabGroups.close(sourceTab);
+    } catch {
+      closed = false;
+    }
+    // 原标签没关掉就不再新建，宁可维持原样也不留下两份
+    if (!closed) { return; }
+    if (!tabGroups.all.includes(targetGroup) || (targetGroup.tabs?.length ?? 0) > 0) { return; }
+    if (!this._host.registry.get(monitorId)) { return; }
+    const viewColumn = targetGroup.viewColumn;
+    this._createPanel(monitorId, typeof viewColumn === 'number' ? viewColumn : vscode.ViewColumn.Active);
+  }
+
+  /** 标签是否绑定指定序号的监视器面板（面板标题固定为 "<index>=<name>"） */
+  private _isMonitorTabOf(tab: vscode.Tab, index: number): boolean {
+    if (!this._isMonitorTabInput(tab.input)) { return false; }
+    const match = /^(\d+)=/.exec(tab.label);
+    return !!match && Number(match[1]) === index;
+  }
+
+  /** 聚焦一个已有但尚未绑定面板的监视器标签（重启后后台标签由工作台惰性恢复，只有激活才回调序列化器） */
+  private async _focusMonitorTab(monitorId: string): Promise<boolean> {
+    const meta = this._host.registry.get(monitorId);
+    const tabGroups = vscode.window.tabGroups;
+    if (!meta || !tabGroups || !Array.isArray(tabGroups.all)) { return false; }
+    const group = tabGroups.all.find((candidate: vscode.TabGroup) => (candidate.tabs ?? []).some((tab: vscode.Tab) => this._isMonitorTabOf(tab, meta.index)));
+    if (!group) { return false; }
+    const tab = group.tabs.find((candidate: vscode.Tab) => this._isMonitorTabOf(candidate, meta.index));
+    if (!tab) { return false; }
+    try {
+      const groupIndex = tabGroups.all.indexOf(group);
+      if (groupIndex >= 0 && group !== tabGroups.activeTabGroup) {
+        const focusCommands = [
+          'workbench.action.focusFirstEditorGroup',
+          'workbench.action.focusSecondEditorGroup',
+          'workbench.action.focusThirdEditorGroup',
+          'workbench.action.focusFourthEditorGroup',
+          'workbench.action.focusFifthEditorGroup',
+          'workbench.action.focusSixthEditorGroup',
+          'workbench.action.focusSeventhEditorGroup',
+          'workbench.action.focusEighthEditorGroup',
+        ];
+        await vscode.commands.executeCommand(
+          groupIndex < focusCommands.length ? focusCommands[groupIndex] : 'workbench.action.focusLastEditorGroup',
+        );
+      }
+      const tabIndex = group.tabs.indexOf(tab);
+      if (tabIndex >= 0) {
+        await vscode.commands.executeCommand('workbench.action.openEditorAtIndex', tabIndex);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** 将指定监视器展示到编辑器区（按 monitorOpenTarget 设置选择分组），已打开则前置 */
   public openMonitorInEditor(monitorId: string): void {
     const meta = this._host.registry.get(monitorId);
@@ -414,11 +734,33 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       vscode.window.showWarningMessage(`[Serial Agent Plus] ${this._t('notifyMonitorNotFound')}`);
       return;
     }
-    for (const [panel, mid] of this._panels) {
-      if (mid === monitorId) {
-        panel.reveal();
-        return;
+    const open = this._openMonitorIds();
+    const existing = [...this._panels].find(([, mid]) => mid === monitorId);
+    if (existing) {
+      const panel = existing[0];
+      // 刚创建的面板在 tab 模型同步前也“不在 open 里”，不能当成已关闭——否则连点两次会开出两个标签。
+      // 只有曾被 tab 模型确认、之后又消失的面板才是“标签已关闭、onDidDispose 尚未到达”的残留绑定
+      if (open.has(monitorId) || !this._panelsSeenInTabs.has(panel)) {
+        try {
+          panel.reveal();
+          // reveal 不产生创建/销毁事件：主动通知上下文键同步（下拉菜单 ✓ 变体）
+          this.onEditorPanelsChanged?.();
+          return;
+        } catch {
+          // 面板对象已销毁：清掉绑定，后续按标签/新建处理
+          this._forgetPanel(panel);
+        }
+      } else {
+        // 标签已关闭、onDidDispose 尚未到达：旧面板已不可用，清掉绑定并确保关闭后重新创建
+        this._forgetPanel(panel);
+        try { panel.dispose(); } catch { /* 已销毁的面板 dispose 是幂等的 */ }
       }
+    }
+    if (open.has(monitorId)) {
+      // 编辑器区已有该监视器的标签但没有可用的面板（重启后后台标签尚未被工作台激活）：
+      // 激活对应标签，由 WebviewPanelSerializer 恢复面板；不再新建第二个标签
+      void this._focusMonitorTab(monitorId);
+      return;
     }
     const target = vscode.workspace.getConfiguration('serialagent-plus')
       .get<'active' | 'beside'>('monitorOpenTarget', 'active');
@@ -428,10 +770,26 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     );
   }
 
+  /**
+   * WebviewPanelSerializer 恢复入口：VS Code 重启后按编辑器布局重建面板时调用。
+   * state 是 webview 内 setState 持久化的 blob（main.js saveState 写入，含绑定的
+   * monitorId）；已关闭的面板不在布局里，VS Code 不会调用本方法——关闭即保持关闭。
+   */
+  public async deserializePanel(panel: vscode.WebviewPanel, state: unknown): Promise<void> {
+    const monitorId = (state && typeof state === 'object'
+      && typeof (state as { monitorId?: unknown }).monitorId === 'string')
+      ? (state as { monitorId: string }).monitorId
+      : '';
+    this.resolveWebviewPanel(panel, monitorId || undefined);
+  }
+
   private _refreshPanelTitle(panel: vscode.WebviewPanel, monitorId: string): void {
     const meta = this._host.registry.get(monitorId);
-    if (meta) {
+    if (!meta) { return; }
+    try {
       panel.title = `${meta.index}=${meta.name}`;
+    } catch {
+      // 面板已随标签关闭但 onDidDispose 尚未到达：忽略，后续清理会撤掉绑定
     }
   }
 
@@ -606,9 +964,13 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     return `[${now.toTimeString().split(' ')[0]}.${String(now.getMilliseconds()).padStart(3, '0')}] `;
   }
 
-  private _prefixTimestamp(monitorId: string, text: string): string {
+  private _timestampPrefix(monitorId: string): string {
     const showTimestamp = this._host.runtime(monitorId)?.manager.config.showTimestamp ?? false;
-    return showTimestamp ? `${this._logTimestamp()}${text}` : text;
+    return showTimestamp ? this._logTimestamp() : '';
+  }
+
+  private _prefixTimestamp(monitorId: string, text: string): string {
+    return `${this._timestampPrefix(monitorId)}${text}`;
   }
 
   /** 新视口打开时回放的日志条（时间戳在产生的视口格式化后此处原样保存） */
@@ -616,26 +978,274 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     if (!monitorId) { return; }
     let ring = this._logRings.get(monitorId);
     if (!ring) {
-      ring = { entries: [], bytes: 0 };
+      ring = { texts: [], kinds: [], head: 0, bytes: 0 };
       this._logRings.set(monitorId, ring);
     }
-    ring.entries.push({ text, kind });
+    ring.texts.push(text);
+    ring.kinds.push(kind === 'echo');
     ring.bytes += Buffer.byteLength(text, 'utf8');
     this._trimLogRing(ring);
   }
 
   /** 按 serialagent-plus.logBufferKB 裁剪（与 webview 一致：至少保留最新一条） */
-  private _trimLogRing(ring: LogRing): void {
-    const limit = this._readLogBufferKB() * 1024;
-    while (ring.entries.length > 1 && ring.bytes > limit) {
-      const oldest = ring.entries.shift();
-      if (!oldest) { break; }
-      ring.bytes -= Buffer.byteLength(oldest.text, 'utf8');
+  private _trimLogRing(ring: LogRing, limit = this._readLogBufferKB() * 1024): void {
+    while (ring.texts.length - ring.head > 1 && ring.bytes > limit) {
+      ring.bytes -= Buffer.byteLength(ring.texts[ring.head], 'utf8');
+      ring.head += 1;
     }
+    if (ring.head >= ring.texts.length) {
+      ring.texts = [];
+      ring.kinds = [];
+      ring.head = 0;
+      return;
+    }
+    if (ring.head >= 1024 && ring.head * 2 >= ring.texts.length) {
+      ring.texts = ring.texts.slice(ring.head);
+      ring.kinds = ring.kinds.slice(ring.head);
+      ring.head = 0;
+    }
+  }
+
+  /** 当前仍然保留的回放条目（绝对顺序，跳过已淘汰死区） */
+  private _logRingEntries(ring: LogRing): LogSnapshotEntry[] {
+    const entries: LogSnapshotEntry[] = [];
+    for (let i = ring.head; i < ring.texts.length; i++) {
+      entries.push({ text: ring.texts[i], kind: ring.kinds[i] ? 'echo' : 'text' });
+    }
+    return entries;
   }
 
   private _clearLogRing(monitorId: string): void {
     this._logRings.delete(monitorId);
+  }
+
+  // ---- 自动保存监控日志（按监视器配置；独立于显示 LogRing 的待写缓冲）----
+
+  private _loadAutoSaveConfigs(): void {
+    const saved = this._context.workspaceState.get<Record<string, Partial<AutoSaveConfig>>>(
+      AUTO_SAVE_CONFIG_KEY,
+      {},
+    ) ?? {};
+    for (const [id, cfg] of Object.entries(saved)) {
+      if (cfg && typeof cfg === 'object') {
+        this._autoSaveConfigs.set(id, this._normalizeAutoSaveConfig(cfg));
+        // 窗口启动即恢复启用的配置：开启一个新的自动保存会话（首次追加写会带分隔块，
+        // 时间 = 窗口启动/恢复的时刻）
+        if (this._autoSaveConfigs.get(id)!.enabled && this._autoSaveConfigs.get(id)!.directory) {
+          this._beginAutoSaveSession(id);
+        }
+      }
+    }
+  }
+
+  /** 开启一个自动保存会话：记录启用时刻（分隔块用），清空"已写过头"的文件集合 */
+  private _beginAutoSaveSession(monitorId: string): void {
+    this._autoSaveSessions.set(monitorId, {
+      startedAt: new Date().toISOString(),
+      writtenFiles: new Set(),
+    });
+  }
+
+  private _endAutoSaveSession(monitorId: string): void {
+    this._autoSaveSessions.delete(monitorId);
+  }
+
+  private _normalizeAutoSaveConfig(raw: Partial<AutoSaveConfig>): AutoSaveConfig {
+    const everyLines = Math.floor(Number(raw.everyLines));
+    return {
+      enabled: raw.enabled === true,
+      everyLines: Number.isFinite(everyLines) && everyLines > 0
+        ? Math.max(AUTO_SAVE_LINES_MIN, Math.min(AUTO_SAVE_LINES_MAX, everyLines))
+        : AUTO_SAVE_LINES_DEFAULT,
+      directory: typeof raw.directory === 'string' ? raw.directory : '',
+      clearAfterSave: raw.clearAfterSave === true,
+    };
+  }
+
+  private _persistAutoSaveConfigs(): void {
+    void this._context.workspaceState.update(AUTO_SAVE_CONFIG_KEY, Object.fromEntries(this._autoSaveConfigs));
+  }
+
+  /** 更新某监视器自动保存配置（webview 提交；规整后持久化并广播所有视口） */
+  private _setAutoSaveConfig(monitorId: string, raw: Partial<AutoSaveConfig>): AutoSaveConfig {
+    const config = this._normalizeAutoSaveConfig(raw);
+    const prev = this._autoSaveConfigs.get(monitorId);
+    this._autoSaveConfigs.set(monitorId, config);
+    const activeBefore = !!(prev?.enabled && prev.directory);
+    const activeNow = !!(config.enabled && config.directory);
+    if (!activeNow) {
+      // 关闭或清空目录：结束会话并丢弃全部自动保存状态（不丢已写文件）
+      this._endAutoSaveSession(monitorId);
+      this._autoSaveBuffers.delete(monitorId);
+      this._autoSaveDropped.delete(monitorId);
+    } else {
+      // 会话边界：从关闭到启动（含首次启用）、换目录 → 新会话（首次追加写带分隔块，
+      // 时间为本次启用的时刻）；仅调整行数/清屏选项不影响会话
+      if (!activeBefore || (prev && prev.directory !== config.directory)) {
+        this._beginAutoSaveSession(monitorId);
+      }
+      const wasErrored = this._autoSaveErrorNotified.delete(monitorId);
+      // 写失败恢复：缓冲可能已积到阈值，立即补一次 flush（走队列保序）
+      if (wasErrored) {
+        this._autoSaveQueueFlush(monitorId);
+      }
+    }
+    this._persistAutoSaveConfigs();
+    this.postMessage({ type: 'autoSaveConfigSync', monitorId, config });
+    return config;
+  }
+
+  /** 接收行进入待写缓冲；达到阈值即 flush 追加写入（显示缓冲裁剪不影响本缓冲）。
+   * 写失败停写期间仍继续收集；缓冲按 logBufferKB 字节上限裁剪（与显示环同限），丢最旧并计数 */
+  private _autoSaveCollect(monitorId: string, lines: string[]): void {
+    const cfg = this._autoSaveConfigs.get(monitorId);
+    if (!cfg?.enabled || !cfg.directory) { return; }
+    let buf = this._autoSaveBuffers.get(monitorId);
+    if (!buf) {
+      buf = { lines: [], head: 0, bytes: 0 };
+      this._autoSaveBuffers.set(monitorId, buf);
+    }
+    for (const line of lines) {
+      buf.lines.push(line);
+      buf.bytes += Buffer.byteLength(line, 'utf8');
+    }
+    // 字节上限与显示环一致（logBufferKB）：磁盘长期不可写时丢最旧，防止内存无界；
+    // 丢弃计数在下次 flush 的分隔段注明
+    const limit = this._readLogBufferKB() * 1024;
+    let dropped = this._autoSaveDropped.get(monitorId) ?? 0;
+    while (buf.lines.length - buf.head > 1 && buf.bytes > limit) {
+      buf.bytes -= Buffer.byteLength(buf.lines[buf.head], 'utf8');
+      buf.head += 1;
+      dropped++;
+    }
+    this._compactAutoSaveBuffer(buf);
+    this._autoSaveDropped.set(monitorId, dropped);
+    // 写失败期间不再敲磁盘；重新保存配置（清除失败标记）后恢复 flush
+    if (buf.lines.length - buf.head >= cfg.everyLines && !this._autoSaveErrorNotified.has(monitorId)) {
+      this._autoSaveQueueFlush(monitorId);
+    }
+  }
+
+  /** 死区过大时压缩自动保存缓冲数组 */
+  private _compactAutoSaveBuffer(buf: AutoSaveBuffer): void {
+    if (buf.head >= buf.lines.length) {
+      buf.lines = [];
+      buf.head = 0;
+      return;
+    }
+    if (buf.head >= 1024 && buf.head * 2 >= buf.lines.length) {
+      buf.lines = buf.lines.slice(buf.head);
+      buf.head = 0;
+    }
+  }
+
+  private _autoSaveByteLength(lines: string[]): number {
+    let total = 0;
+    for (const line of lines) { total += Buffer.byteLength(line, 'utf8'); }
+    return total;
+  }
+
+  /** flush 串行化：同一监视器的写文件严格按缓冲快照顺序执行（并发 append 会乱序） */
+  private _autoSaveQueueFlush(monitorId: string): void {
+    const prev = this._autoSaveFlushChains.get(monitorId) ?? Promise.resolve();
+    const next = prev.then(() => this._autoSaveFlush(monitorId), () => this._autoSaveFlush(monitorId));
+    this._autoSaveFlushChains.set(monitorId, next);
+  }
+
+  /** 按天文件名：<安全名>-<yyyymmdd>.log（名称只保留安全字符，跨平台一致） */
+  private _autoSaveFilePath(monitorId: string): string {
+    const cfg = this._autoSaveConfigs.get(monitorId);
+    if (!cfg?.directory) { return ''; }
+    const meta = this._host.registry.get(monitorId);
+    const safeName = (meta?.name ?? 'monitor').replace(/[\\/:*?"<>|]/g, '_').slice(0, 64) || 'monitor';
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+    return path.join(cfg.directory, `${safeName}-${stamp}.log`);
+  }
+
+  /**
+   * 把待写缓冲追加写入按天文件。
+   * 同步取走缓冲内容后再异步写：写入期间新行继续进新缓冲，互不阻塞。
+   * 自动保存会话（从关闭到启动算一个新会话）内每个文件首次写入时先落一段
+   * 分隔块（分割线 + 监视器信息 + 启用自动保存的时间），与之前的自动保存内容
+   * 分开；待写缓冲被裁剪丢弃的行数也在其中注明。
+   */
+  private async _autoSaveFlush(monitorId: string): Promise<void> {
+    const pending = this._autoSaveBuffers.get(monitorId);
+    if (!pending || pending.lines.length - pending.head === 0) { return; }
+    const buf = pending.lines.slice(pending.head);
+    this._autoSaveBuffers.set(monitorId, { lines: [], head: 0, bytes: 0 });
+
+    const cfg = this._autoSaveConfigs.get(monitorId);
+    const file = this._autoSaveFilePath(monitorId);
+    const session = this._autoSaveSessions.get(monitorId);
+    if (!cfg || !file || !session) { return; }
+
+    // 会话内该文件是否已写过：保证会话内每个新按日文件只有一段分隔块
+    const isFirstWrite = !session.writtenFiles.has(file);
+    session.writtenFiles.add(file);
+
+    const chunks: string[] = [];
+    if (isFirstWrite) {
+      chunks.push(this._buildAutoSaveDivider(monitorId, session.startedAt));
+    }
+    const dropped = this._autoSaveDropped.get(monitorId) ?? 0;
+    if (dropped > 0) {
+      chunks.push(`# ${this._t('autoSaveDropped', [String(dropped)])}`);
+      this._autoSaveDropped.delete(monitorId);
+    }
+    chunks.push(...buf);
+
+    try {
+      await fsp.appendFile(file, `${chunks.join('\n')}\n`, { encoding: 'utf8' });
+      if (cfg.clearAfterSave) {
+        this.clearMonitorLog(monitorId);
+      } else {
+        vscode.window.showInformationMessage(
+          `[Serial Agent Plus] ${this._t('autoSaveSaved', [String(buf.length), file])}`,
+        );
+      }
+    } catch (err) {
+      // 写失败：行放回缓冲（不丢数据），停写但继续收集（有字节上限）；重新保存配置即恢复。
+      // 首次写失败时撤销该文件的"已写过"记忆：下次成功写入时仍会补分隔块（会话时间不变）。
+      // 监视器已被删除（收尾清理在写盘期间跑完）：不再恢复任何状态，否则这些条目永久残留
+      if (!this._host.registry.get(monitorId)) {
+        return;
+      }
+      if (isFirstWrite) {
+        session.writtenFiles.delete(file);
+      }
+      const failedBytes = this._autoSaveByteLength(buf);
+      const existing = this._autoSaveBuffers.get(monitorId);
+      if (existing) {
+        // 失败的旧行排到写盘期间新收集的行之前（保留顺序），数组重置为紧凑存储
+        const newer = existing.lines.slice(existing.head);
+        existing.lines = buf.concat(newer);
+        existing.head = 0;
+        existing.bytes += failedBytes;
+      } else {
+        this._autoSaveBuffers.set(monitorId, { lines: buf, head: 0, bytes: failedBytes });
+      }
+      this._autoSaveErrorNotified.add(monitorId);
+      vscode.window.showWarningMessage(
+        `[Serial Agent Plus] ${this._t('autoSaveSaveFailed')} ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /** 分隔块：分割线 + 监视器信息 + 启用自动保存的时间（与之前的自动保存日志明确分开） */
+  private _buildAutoSaveDivider(monitorId: string, startedAt: string): string {
+    const meta = this._host.registry.get(monitorId);
+    const rt = this._host.runtime(monitorId);
+    const cfg = rt?.manager.config;
+    const label = meta ? `${meta.index}=${meta.name}` : monitorId;
+    const lines = [
+      '='.repeat(72),
+      `# ${this._t('autoSaveSection')} — ${label}`,
+      `# ${this._t('autoSaveHeaderEnabledAt')}: ${startedAt}`,
+      cfg?.port ? `# ${this._t('autoSaveHeaderPort')}: ${cfg.port} @ ${cfg.baudRate} ${cfg.parity}` : '# port: (not set)',
+    ];
+    return lines.join('\n') + '\n' + '='.repeat(72);
   }
 
   /** 清空某监视器日志：缓冲 + 计数 + 终端实时行 + 回放环，并广播给所有视口 */
@@ -668,8 +1278,31 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
 
   public postMessage(message: Record<string, unknown>) {
     void this._view?.webview.postMessage(message);
-    for (const [panel] of this._panels) {
-      void panel.webview.postMessage(message);
+    for (const panel of this._panels.keys()) {
+      void this._panelWebview(panel)?.postMessage(message);
+    }
+  }
+
+  /** 该视口当前是否正在显示指定监视器的日志 */
+  private _isWebviewWatchingLog(webview: vscode.Webview, monitorId: string, boundMonitorId = ''): boolean {
+    const active = this._webviewActiveMonitor.get(webview);
+    if (active) { return active === monitorId; }
+    // 编辑器面板在 webview 上报当前监视器前以绑定关系为准；侧边栏未上报前不投递（切换后由快照补全）
+    return !!boundMonitorId && boundMonitorId === monitorId;
+  }
+
+  /** 定向投递日志类消息：只发给当前显示该监视器的视口，避免每个视口囤积所有监视器的日志副本 */
+  private _postLogMessage(monitorId: string, message: Record<string, unknown>): void {
+    if (!monitorId) { return; }
+    const viewWebview = this._view?.webview;
+    if (viewWebview && this._isWebviewWatchingLog(viewWebview, monitorId)) {
+      void viewWebview.postMessage(message);
+    }
+    for (const [panel, boundMonitorId] of this._panels) {
+      const webview = this._panelWebview(panel);
+      if (webview && this._isWebviewWatchingLog(webview, monitorId, boundMonitorId)) {
+        void webview.postMessage(message);
+      }
     }
   }
 
@@ -773,10 +1406,10 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       : vscode.Uri.file(path.join(os.homedir(), fileName));
 
     const target = await vscode.window.showSaveDialog({
-      saveLabel: 'Save Serial Log',
+      saveLabel: this._t('saveLogDialogLabel'),
       filters: {
-        'Log Files': ['log', 'txt'],
-        'All Files': ['*'],
+        [this._t('fileFilterLog')]: ['log', 'txt'],
+        [this._t('fileFilterAll')]: ['*'],
       },
       defaultUri,
     });
@@ -788,7 +1421,42 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     const header = this._buildLogHeader(monitorId, logLines.length, now);
     const content = `${[...header, ...logLines].join('\n')}\n`;
     await vscode.workspace.fs.writeFile(target, Buffer.from(content, 'utf8'));
-    vscode.window.showInformationMessage(`[Serial Agent Plus] ${this._t('logSaved', [target.fsPath])}`);
+  }
+
+  /** 原始字节（hex 文本块）保存文件名：serial-agent-plus-raw-<监视器名>-<时间戳>.txt（hex 文本，逐块一行） */
+  private _defaultRawHexFileName(monitorId: string, now: Date): string {
+    const meta = this._host.registry.get(monitorId);
+    const segment = this._sanitizeFileNameSegment(meta?.name ?? 'monitor');
+    return `serial-agent-plus-raw-${segment}-${this._compactTimestamp(now)}.txt`;
+  }
+
+  private async _saveRawHexToFile(monitorId: string): Promise<void> {
+    const rt = this._host.runtime(monitorId);
+    if (!rt) { return; }
+    const blocks = rt.manager.getHexBuffer();
+    if (blocks.length === 0) {
+      return;
+    }
+    const now = new Date();
+    const fileName = this._defaultRawHexFileName(monitorId, now);
+    const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+    const defaultUri = workspaceFolder
+      ? vscode.Uri.joinPath(workspaceFolder.uri, fileName)
+      : vscode.Uri.file(path.join(os.homedir(), fileName));
+
+    const target = await vscode.window.showSaveDialog({
+      saveLabel: this._t('saveRawDialogLabel'),
+      filters: {
+        [this._t('fileFilterText')]: ['txt'],
+        [this._t('fileFilterAll')]: ['*'],
+      },
+      defaultUri,
+    });
+    if (!target) { return; }
+
+    const header = this._buildLogHeader(monitorId, blocks.length, now);
+    const content = `${[...header, ...blocks].join('\n')}\n`;
+    await vscode.workspace.fs.writeFile(target, Buffer.from(content, 'utf8'));
   }
 
   private _initializeView(webview: vscode.Webview, monitorId?: string): void {
@@ -834,6 +1502,7 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
       sharedQuickCommands: this._host.getSharedQuickCommands(),
       uiState: this._loadPanelUiState(),
       options: this._readUiOptions(),
+      autoSave: Object.fromEntries(this._autoSaveConfigs),
     });
     // 全局日志缓冲上限直发本视口：webview 不再从各监视器配置里读该字段
     // （它是全局设置；激活时的广播可能早于脚本就绪而丢失，ready 后会重发）
@@ -887,6 +1556,12 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         case 'ready': {
           // 视口脚本已注册消息监听：补发初始状态（首次下发可能早于脚本就绪而丢失）
           this._sendInitialState(webview, boundMonitorId);
+          break;
+        }
+
+        case 'setActiveMonitor': {
+          // 视口切换当前监视器：之后的日志只定向发给正在显示该监视器的视口
+          if (monitorId) { this._webviewActiveMonitor.set(webview, monitorId); }
           break;
         }
 
@@ -1000,14 +1675,16 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
         }
 
         case 'requestMonitorSnapshot': {
-          // 新视口 / 切换标签：回放该监视器的日志与终端快照，两个视口数据保持一致
+          // 新视口 / 切换标签：回放该监视器的日志与终端快照，两个视口数据保持一致。
+          // 同时记下该视口当前监视器（日志按视口定向投递，切换后先快照补历史再收增量）
           if (!monitorId) { break; }
+          this._webviewActiveMonitor.set(webview, monitorId);
           const rt = this._host.runtime(monitorId);
           const ring = this._logRings.get(monitorId);
           void webview.postMessage({
             type: 'monitorSnapshot',
             monitorId,
-            entries: ring ? ring.entries.map((entry) => ({ ...entry })) : [],
+            entries: ring ? this._logRingEntries(ring) : [],
             terminal: rt ? rt.session.snapshot() : null,
           });
           break;
@@ -1042,6 +1719,11 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           const lineEnding = typeof data.lineEnding === 'string'
             ? data.lineEnding
             : cfg.lineEnding;
+          // 视口已按自己的 Echo 选项生成了回显文本：同步记入宿主回放环，
+          // 切换监视器后再切回时快照仍能恢复这条回显
+          if (typeof data.echoText === 'string' && data.echoText) {
+            this._appendLogRing(monitorId, data.echoText, 'echo');
+          }
           await rt.manager.send(data.text, hexSend, lineEnding);
           break;
         }
@@ -1125,6 +1807,18 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           break;
         }
 
+        case 'copyRawHex': {
+          // 复制原始接收字节（hex 文本块）：数据源为 manager 的原始字节环形缓冲，
+          // 与显示模式/解码无关；空缓冲不复制
+          if (!monitorId) { break; }
+          const rt = this._host.runtime(monitorId);
+          if (!rt) { break; }
+          const blocks = rt.manager.getHexBuffer();
+          if (blocks.length === 0) { break; }
+          await vscode.env.clipboard.writeText(blocks.join('\n'));
+          break;
+        }
+
         case 'runSequence': {
           // 启停顺序发送：host 侧逐行发送并广播运行状态（loop = 循环模式）
           if (!monitorId) { break; }
@@ -1144,10 +1838,49 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
           break;
         }
 
+        case 'chooseAutoSaveDir': {
+          // 文件夹浏览：默认定位到已配置目录；未配置则定位到工作区（无工作区回退用户目录）
+          if (!monitorId) { break; }
+          const cfg = this._autoSaveConfigs.get(monitorId);
+          const workspaceUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+          const defaultUri = cfg?.directory
+            ? vscode.Uri.file(cfg.directory)
+            : (workspaceUri ?? vscode.Uri.file(os.homedir()));
+          const picked = await vscode.window.showOpenDialog({
+            canSelectFolders: true,
+            canSelectFiles: false,
+            canSelectMany: false,
+            openLabel: this._t('autoSaveBrowse'),
+            defaultUri,
+          });
+          if (picked?.[0]) {
+            void webview.postMessage({
+              type: 'autoSaveDirPicked',
+              monitorId,
+              directory: picked[0].fsPath,
+            });
+          }
+          break;
+        }
+
+        case 'saveAutoSaveConfig': {
+          // 每监视器自动保存配置：规整 + workspaceState 持久化 + 广播所有视口
+          if (!monitorId || !data.config || typeof data.config !== 'object') { break; }
+          this._setAutoSaveConfig(monitorId, data.config as Partial<AutoSaveConfig>);
+          break;
+        }
+
         case 'saveLogToFile': {
           // monitorId 决定默认文件名与文件头部的串口信息；缺失时回退到主监视器
           const targetId = monitorId || this._host.list()[0]?.id || '';
           await this._saveLogToFile(targetId, data.lines ?? []);
+          break;
+        }
+
+        case 'saveRawHexToFile': {
+          // 保存原始接收字节（hex 文本块逐行）：数据源与显示模式/解码无关
+          if (!monitorId) { break; }
+          await this._saveRawHexToFile(monitorId);
           break;
         }
 
@@ -1305,8 +2038,24 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
     <div class="log-toolbar">
       <input id="log-search" class="log-search-input" type="text" placeholder="${T('searchPh')}" data-i18n-ph="searchPh" />
       <button id="btn-freeze" class="btn-secondary btn-compact" type="button" data-i18n="freeze">${T('freeze')}</button>
-      <button id="btn-copy-log" class="btn-secondary btn-compact" type="button" data-i18n="copy">${T('copy')}</button>
-      <button id="btn-save-log" class="btn-secondary btn-compact" type="button" data-i18n="save">${T('save')}</button>
+      <div id="copy-log-split" class="copy-log-split">
+        <button id="btn-copy-log" class="btn-secondary btn-compact copy-log-main" type="button" title="${T('copyAllTip')}" data-i18n-title="copyAllTip" data-i18n="copy">${T('copy')}</button>
+        <button id="btn-copy-log-more" class="btn-secondary btn-compact copy-log-more" type="button" title="${T('copyMoreTip')}" data-i18n-title="copyMoreTip" aria-haspopup="true" aria-expanded="false">▾</button>
+        <div id="copy-log-menu" class="copy-log-menu hidden">
+          <button id="btn-copy-all" class="copy-log-menu-item" type="button" data-i18n="copyAllLog">${T('copyAllLog')}</button>
+          <button id="btn-copy-visible" class="copy-log-menu-item" type="button" data-i18n="copyLogArea">${T('copyLogArea')}</button>
+          <button id="btn-copy-raw-hex" class="copy-log-menu-item" type="button" data-i18n="copyRawHex">${T('copyRawHex')}</button>
+        </div>
+      </div>
+      <div id="save-log-split" class="copy-log-split">
+        <button id="btn-save-log" class="btn-secondary btn-compact copy-log-main" type="button" title="${T('saveAllTip')}" data-i18n-title="saveAllTip" data-i18n="save">${T('save')}</button>
+        <button id="btn-save-log-more" class="btn-secondary btn-compact copy-log-more" type="button" title="${T('saveMoreTip')}" data-i18n-title="saveMoreTip" aria-haspopup="true" aria-expanded="false">▾</button>
+        <div id="save-log-menu" class="copy-log-menu hidden">
+          <button id="btn-save-all" class="copy-log-menu-item" type="button" data-i18n="saveAllLog">${T('saveAllLog')}</button>
+          <button id="btn-save-visible" class="copy-log-menu-item" type="button" data-i18n="saveLogArea">${T('saveLogArea')}</button>
+          <button id="btn-save-raw-hex" class="copy-log-menu-item" type="button" data-i18n="saveRawHex">${T('saveRawHex')}</button>
+        </div>
+      </div>
       <button id="btn-clear" class="btn-secondary btn-icon-compact" type="button" title="${T('clearTip')}" data-i18n-title="clearTip" aria-label="${T('clearTip')}" data-i18n-aria="clearTip">
         <svg class="btn-icon-svg clear-broom" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="currentColor">
           <path d="M14.854 1.146a.5.5 0 0 0-.707 0L9.476 5.817A3.5 3.5 0 0 0 4.653 6.19l-.684.639-2.675 1.216a.5.5 0 0 0-.285.809l6 6a.5.5 0 0 0 .443.138.5.5 0 0 0 .366-.245l1.212-2.667.686-.686A3.5 3.5 0 0 0 10.184 6.524l4.67-4.67a.5.5 0 0 0 0-.707ZM4.141 7.849l4.01 4.01-.808 1.777L2.364 8.657 4.141 7.849Zm4.609 3.194L4.969 7.263l.372-.347.012-.012A2.5 2.5 0 0 1 9.146 6.854a2.5 2.5 0 0 1-1.793 4.189h-.003Z"/>
@@ -1352,6 +2101,33 @@ export class SerialPanelProvider implements vscode.WebviewViewProvider, vscode.D
             <option value="gbk">GBK</option>
           </select>
         </label>
+      </div>
+      <div class="advanced-section">
+        <div class="advanced-section-title">
+          <span id="autosave-section-title" data-i18n="autoSaveSection">${T('autoSaveSection')}</span>
+          <span id="autosave-info" class="codicon codicon-info advanced-info" title="${T('autoSaveHint')}" data-i18n-title="autoSaveHint"></span>
+          <span class="spacer"></span>
+          <label id="autosave-enable-label" class="option-item trigger-flag" title="${T('autoSaveEnableTip')}" data-i18n-title="autoSaveEnableTip">
+            <input type="checkbox" id="autosave-enabled" />
+            <span data-i18n="autoSaveEnable">${T('autoSaveEnable')}</span>
+          </label>
+        </div>
+        <div class="autosave-row">
+          <label class="option-item send-ending-option" title="${T('autoSaveEveryTip')}" data-i18n-title="autoSaveEveryTip">
+            <span data-i18n="autoSaveEvery">${T('autoSaveEvery')}</span>
+            <input id="autosave-every-lines" class="periodic-interval-input" type="number" min="1" max="100000" step="1" value="500" />
+            <span data-i18n="autoSaveLinesUnit">${T('autoSaveLinesUnit')}</span>
+          </label>
+          <label class="option-item trigger-flag" title="${T('autoSaveClearTip')}" data-i18n-title="autoSaveClearTip">
+            <input type="checkbox" id="autosave-clear-after" />
+            <span data-i18n="autoSaveClearAfter">${T('autoSaveClearAfter')}</span>
+          </label>
+        </div>
+        <div class="autosave-row">
+          <span id="autosave-dir-label" data-i18n="autoSaveDir">${T('autoSaveDir')}</span>
+          <input id="autosave-dir-input" class="autosave-dir-input" type="text" readonly placeholder="${T('autoSaveDirNone')}" data-i18n-ph="autoSaveDirNone" title="${T('autoSaveDirTip')}" data-i18n-title="autoSaveDirTip" />
+          <button id="btn-autosave-browse" class="btn-secondary btn-compact" type="button" title="${T('autoSaveBrowseTip')}" data-i18n-title="autoSaveBrowseTip" data-i18n="autoSaveBrowse">${T('autoSaveBrowse')}</button>
+        </div>
       </div>
       <div class="advanced-section">
         <div class="advanced-section-title">
